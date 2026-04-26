@@ -1,0 +1,167 @@
+package config
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestLoadFile(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "bore.toml")
+	err := os.WriteFile(path, []byte(`
+[server]
+base_domain = "dev.example.com"
+
+[[clients]]
+name = "laptop"
+token_hash = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+subdomains = ["app", "webhook"]
+`), 0o600)
+	if err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	cfg, err := LoadFile(path)
+	if err != nil {
+		t.Fatalf("LoadFile returned error: %v", err)
+	}
+
+	if cfg.Server.Listen != "127.0.0.1:8080" {
+		t.Fatalf("Server.Listen = %q, want default", cfg.Server.Listen)
+	}
+	if cfg.Server.ControlPath != DefaultControlPath {
+		t.Fatalf("Server.ControlPath = %q, want %q", cfg.Server.ControlPath, DefaultControlPath)
+	}
+	if !cfg.AllowsSubdomain("app") {
+		t.Fatal("AllowsSubdomain(app) = false, want true")
+	}
+	if cfg.AllowsSubdomain("other") {
+		t.Fatal("AllowsSubdomain(other) = true, want false")
+	}
+}
+
+func TestLoadFileRejectsUnknownKeys(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "bore.toml")
+	err := os.WriteFile(path, []byte(`
+[server]
+base_domain = "dev.example.com"
+unknown = true
+
+[[clients]]
+name = "laptop"
+token_env = "BORE_TOKEN"
+subdomains = ["*"]
+`), 0o600)
+	if err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	_, err = LoadFile(path)
+	if err == nil {
+		t.Fatal("LoadFile returned nil error for unknown key")
+	}
+	if !strings.Contains(err.Error(), "unknown config key") {
+		t.Fatalf("error = %v, want unknown config key", err)
+	}
+}
+
+func TestWildcardSubdomain(t *testing.T) {
+	cfg := Default()
+	cfg.Server.BaseDomain = "dev.example.com"
+	cfg.Clients = []ClientConfig{
+		{
+			Name:       "default",
+			TokenEnv:   "BORE_TOKEN",
+			Subdomains: []string{"*"},
+		},
+	}
+
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("Validate returned error: %v", err)
+	}
+	if !cfg.AllowsSubdomain("anything") {
+		t.Fatal("AllowsSubdomain(anything) = false, want true")
+	}
+	if cfg.AllowsSubdomain("not.valid") {
+		t.Fatal("AllowsSubdomain(not.valid) = true, want false")
+	}
+}
+
+func TestExtractSubdomain(t *testing.T) {
+	tests := []struct {
+		name       string
+		host       string
+		baseDomain string
+		want       string
+		wantOK     bool
+	}{
+		{
+			name:       "subdomain",
+			host:       "app.dev.example.com",
+			baseDomain: "dev.example.com",
+			want:       "app",
+			wantOK:     true,
+		},
+		{
+			name:       "subdomain with port",
+			host:       "app.dev.example.com:443",
+			baseDomain: "dev.example.com",
+			want:       "app",
+			wantOK:     true,
+		},
+		{
+			name:       "base domain",
+			host:       "dev.example.com",
+			baseDomain: "dev.example.com",
+			wantOK:     false,
+		},
+		{
+			name:       "nested subdomain",
+			host:       "one.two.dev.example.com",
+			baseDomain: "dev.example.com",
+			wantOK:     false,
+		},
+		{
+			name:       "different domain",
+			host:       "app.example.com",
+			baseDomain: "dev.example.com",
+			wantOK:     false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, gotOK := ExtractSubdomain(tc.host, tc.baseDomain)
+			if gotOK != tc.wantOK {
+				t.Fatalf("ok = %v, want %v", gotOK, tc.wantOK)
+			}
+			if got != tc.want {
+				t.Fatalf("subdomain = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestParseByteSize(t *testing.T) {
+	tests := map[string]int64{
+		"1":    1,
+		"2b":   2,
+		"3kb":  3 * 1024,
+		"4mb":  4 * 1024 * 1024,
+		"5gb":  5 * 1024 * 1024 * 1024,
+		" 6M ": 6 * 1024 * 1024,
+	}
+
+	for raw, want := range tests {
+		got, err := ParseByteSize(raw)
+		if err != nil {
+			t.Fatalf("ParseByteSize(%q) returned error: %v", raw, err)
+		}
+		if got != want {
+			t.Fatalf("ParseByteSize(%q) = %d, want %d", raw, got, want)
+		}
+	}
+}

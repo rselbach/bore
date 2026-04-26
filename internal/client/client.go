@@ -1,0 +1,403 @@
+package client
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"net/url"
+	"sync"
+	"time"
+
+	"github.com/coder/websocket"
+	"github.com/rselbach/bore/internal/tunnel"
+)
+
+// Client connects to a Bore server and forwards tunneled HTTP requests
+// to a local service.
+type Client struct {
+	serverURL string
+	subdomain string
+	localBase *url.URL
+	token     string
+	logger    *log.Logger
+
+	conn    *websocket.Conn
+	writeMu sync.Mutex
+	mu      sync.Mutex
+	pending map[string]*requestState
+}
+
+type requestState struct {
+	ctx    context.Context
+	cancel context.CancelFunc
+	bodyW  *io.PipeWriter
+	mu     sync.Mutex
+	closed bool
+}
+
+// New creates a tunnel client.
+func New(serverURL, subdomain, localURL, token string, logger *log.Logger) (*Client, error) {
+	local, err := url.Parse(localURL)
+	if err != nil {
+		return nil, fmt.Errorf("parse local URL: %w", err)
+	}
+	return &Client{
+		serverURL: serverURL,
+		subdomain: subdomain,
+		localBase: local,
+		token:     token,
+		logger:    logger,
+		pending:   make(map[string]*requestState),
+	}, nil
+}
+
+var errEvicted = errors.New("evicted by newer client")
+
+// Run connects to the Bore server with exponential backoff reconnection
+// and blocks until ctx is cancelled.
+func (c *Client) Run(ctx context.Context) error {
+	var backoff time.Duration
+	for {
+		connCtx, connCancel := context.WithCancel(ctx)
+		err := c.runOnce(connCtx)
+		connCancel()
+		time.Sleep(100 * time.Millisecond) // drain in-flight request goroutines
+
+		if err == nil || errors.Is(err, errEvicted) || ctx.Err() != nil {
+			return nil
+		}
+
+		c.logger.Printf("disconnected: %v", err)
+		backoff = c.nextBackoff(backoff)
+		c.logger.Printf("reconnecting in %v...", backoff)
+		select {
+		case <-time.After(backoff):
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
+
+// runOnce connects to the server and runs the read loop for a single
+// tunnel session. It returns when the connection ends or ctx is cancelled.
+func (c *Client) runOnce(ctx context.Context) error {
+	wsURL, err := c.webSocketURL()
+	if err != nil {
+		return err
+	}
+
+	c.conn, _, err = websocket.Dial(ctx, wsURL, &websocket.DialOptions{
+		HTTPHeader: http.Header{
+			"Authorization": []string{"Bearer " + c.token},
+		},
+	})
+	if err != nil {
+		return fmt.Errorf("dial tunnel: %w", err)
+	}
+	c.conn.SetReadLimit(1 << 20)
+	defer c.conn.Close(websocket.StatusNormalClosure, "")
+
+	if err := writeJSON(ctx, c.conn, tunnel.HelloMessage{
+		Type:      tunnel.TypeHello,
+		Subdomain: c.subdomain,
+	}); err != nil {
+		return fmt.Errorf("send hello: %w", err)
+	}
+
+	var welcome tunnel.WelcomeMessage
+	if err := readJSON(ctx, c.conn, &welcome); err != nil {
+		return fmt.Errorf("read welcome: %w", err)
+	}
+	c.logger.Printf("connected: %s", welcome.Message)
+
+	for {
+		typ, data, err := c.conn.Read(ctx)
+		if err != nil {
+			if websocket.CloseStatus(err) == websocket.StatusGoingAway {
+				c.logger.Printf("evicted by newer client")
+				return errEvicted
+			}
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return fmt.Errorf("read message: %w", err)
+		}
+
+		switch typ {
+		case websocket.MessageText:
+			if err := c.handleText(ctx, data); err != nil {
+				c.logger.Printf("handle text: %v", err)
+			}
+		case websocket.MessageBinary:
+			if err := c.handleBinary(data); err != nil {
+				c.logger.Printf("handle binary: %v", err)
+			}
+		}
+	}
+}
+
+func (c *Client) nextBackoff(prev time.Duration) time.Duration {
+	const (
+		initial = 500 * time.Millisecond
+		max     = 30 * time.Second
+	)
+	if prev == 0 {
+		return initial
+	}
+	next := prev * 2
+	if next > max {
+		return max
+	}
+	return next
+}
+
+func (c *Client) handleText(ctx context.Context, data []byte) error {
+	var base struct {
+		Type string `json:"type"`
+	}
+	if err := json.Unmarshal(data, &base); err != nil {
+		return err
+	}
+
+	switch base.Type {
+	case tunnel.TypeRequestStart:
+		var msg tunnel.RequestStartMessage
+		if err := json.Unmarshal(data, &msg); err != nil {
+			return err
+		}
+		reqCtx, cancel := context.WithCancel(ctx)
+		bodyR, bodyW := io.Pipe()
+		rs := &requestState{
+			ctx:    reqCtx,
+			cancel: cancel,
+			bodyW:  bodyW,
+		}
+		c.mu.Lock()
+		c.pending[msg.RequestID] = rs
+		c.mu.Unlock()
+		go c.handleRequest(reqCtx, &msg, bodyR, rs)
+
+	case tunnel.TypeRequestEnd:
+		var msg tunnel.RequestEndMessage
+		if err := json.Unmarshal(data, &msg); err != nil {
+			return err
+		}
+		c.handleRequestEnd(&msg)
+
+	case tunnel.TypeAbort:
+		var msg tunnel.AbortMessage
+		if err := json.Unmarshal(data, &msg); err != nil {
+			return err
+		}
+		c.handleAbort(&msg)
+
+	case tunnel.TypePing:
+		_ = writeJSON(ctx, c.conn, tunnel.PongMessage{Type: tunnel.TypePong})
+
+	default:
+		// Ignore unknown message types for forward compatibility.
+	}
+	return nil
+}
+
+func (c *Client) handleBinary(data []byte) error {
+	if len(data) < tunnel.RequestIDLength {
+		return fmt.Errorf("binary frame too short: %d bytes", len(data))
+	}
+	requestID := string(data[:tunnel.RequestIDLength]) //nolint:staticcheck // explicit conversion needed for map key
+	chunk := data[tunnel.RequestIDLength:]
+
+	c.mu.Lock()
+	rs, ok := c.pending[requestID]
+	c.mu.Unlock()
+	if !ok {
+		return nil
+	}
+
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	if rs.closed {
+		return nil
+	}
+	if len(chunk) > 0 {
+		if _, err := rs.bodyW.Write(chunk); err != nil {
+			return fmt.Errorf("write body chunk: %w", err)
+		}
+	}
+	return nil
+}
+
+func (c *Client) handleRequestEnd(msg *tunnel.RequestEndMessage) {
+	c.mu.Lock()
+	rs, ok := c.pending[msg.RequestID]
+	c.mu.Unlock()
+	if !ok {
+		return
+	}
+
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	if !rs.closed {
+		rs.bodyW.Close()
+		rs.closed = true
+	}
+}
+
+func (c *Client) handleAbort(msg *tunnel.AbortMessage) {
+	c.mu.Lock()
+	rs, ok := c.pending[msg.RequestID]
+	c.mu.Unlock()
+	if !ok {
+		return
+	}
+	rs.cancel()
+}
+
+func (c *Client) handleRequest(ctx context.Context, msg *tunnel.RequestStartMessage, bodyR io.Reader, rs *requestState) {
+	defer func() {
+		c.mu.Lock()
+		delete(c.pending, msg.RequestID)
+		c.mu.Unlock()
+		rs.mu.Lock()
+		if !rs.closed {
+			rs.bodyW.Close()
+			rs.closed = true
+		}
+		rs.mu.Unlock()
+	}()
+
+	localURL := c.localBase.ResolveReference(&url.URL{Path: msg.Path})
+
+	req, err := http.NewRequestWithContext(ctx, msg.Method, localURL.String(), bodyR)
+	if err != nil {
+		c.sendErrorResponse(ctx, msg.RequestID, http.StatusBadGateway)
+		return
+	}
+
+	for k, vv := range msg.Headers {
+		for _, v := range vv {
+			req.Header.Add(k, v)
+		}
+	}
+
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		c.logger.Printf("local request failed: %v", err)
+		c.sendErrorResponse(ctx, msg.RequestID, http.StatusBadGateway)
+		return
+	}
+	defer resp.Body.Close()
+
+	headers := make(map[string][]string)
+	for k, vv := range resp.Header {
+		headers[k] = vv
+	}
+
+	if err := c.writeJSON(ctx, tunnel.ResponseStartMessage{
+		Type:      tunnel.TypeResponseStart,
+		RequestID: msg.RequestID,
+		Status:    resp.StatusCode,
+		Headers:   headers,
+	}); err != nil {
+		c.logger.Printf("send response_start: %v", err)
+		return
+	}
+
+	buf := make([]byte, 32*1024)
+	for {
+		n, err := resp.Body.Read(buf)
+		if n > 0 {
+			frame := make([]byte, tunnel.RequestIDLength+n)
+			copy(frame, msg.RequestID)
+			copy(frame[tunnel.RequestIDLength:], buf[:n])
+			if err := c.writeFrame(ctx, frame); err != nil {
+				c.logger.Printf("send body: %v", err)
+				return
+			}
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			c.logger.Printf("read local body: %v", err)
+			return
+		}
+	}
+
+	if err := c.writeJSON(ctx, tunnel.ResponseEndMessage{
+		Type:      tunnel.TypeResponseEnd,
+		RequestID: msg.RequestID,
+	}); err != nil {
+		c.logger.Printf("send response_end: %v", err)
+	}
+}
+
+func (c *Client) sendErrorResponse(ctx context.Context, requestID string, status int) {
+	_ = c.writeJSON(ctx, tunnel.ResponseStartMessage{
+		Type:      tunnel.TypeResponseStart,
+		RequestID: requestID,
+		Status:    status,
+	})
+	_ = c.writeJSON(ctx, tunnel.ResponseEndMessage{
+		Type:      tunnel.TypeResponseEnd,
+		RequestID: requestID,
+	})
+}
+
+func (c *Client) writeJSON(ctx context.Context, v interface{}) error {
+	data, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	return c.conn.Write(ctx, websocket.MessageText, data)
+}
+
+func (c *Client) writeFrame(ctx context.Context, frame []byte) error {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	return c.conn.Write(ctx, websocket.MessageBinary, frame)
+}
+
+func (c *Client) webSocketURL() (string, error) {
+	u, err := url.Parse(c.serverURL)
+	if err != nil {
+		return "", fmt.Errorf("parse server URL: %w", err)
+	}
+
+	switch u.Scheme {
+	case "https":
+		u.Scheme = "wss"
+	case "http":
+		u.Scheme = "ws"
+	default:
+		return "", fmt.Errorf("unsupported server scheme %q", u.Scheme)
+	}
+
+	u.Path = "/_bore/tunnel"
+	return u.String(), nil
+}
+
+func readJSON(ctx context.Context, conn *websocket.Conn, v interface{}) error {
+	typ, data, err := conn.Read(ctx)
+	if err != nil {
+		return err
+	}
+	if typ != websocket.MessageText {
+		return fmt.Errorf("expected text message, got %v", typ)
+	}
+	return json.Unmarshal(data, v)
+}
+
+func writeJSON(ctx context.Context, conn *websocket.Conn, v interface{}) error {
+	data, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	return conn.Write(ctx, websocket.MessageText, data)
+}

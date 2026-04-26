@@ -1,0 +1,472 @@
+package tunnel
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/coder/websocket"
+	"github.com/google/uuid"
+)
+
+// ErrTooManyConcurrent is returned by Forward when the tunnel has
+// reached its configured maximum number of in-flight requests.
+var ErrTooManyConcurrent = errors.New("too many concurrent requests")
+
+// ProxyResponse is the response received from a tunnel client for a
+// proxied request.
+type ProxyResponse struct {
+	Status int
+	Header http.Header
+	Body   io.ReadCloser
+}
+
+// Session manages a single WebSocket tunnel connection from a client.
+// It multiplexes proxied HTTP requests over the WebSocket by
+// assigning each request a unique request_id.
+type Session struct {
+	conn          *websocket.Conn
+	ctx           context.Context
+	cancel        context.CancelFunc
+	logger        *log.Logger
+	idleTimeout   time.Duration
+	maxConcurrent int
+
+	writeMu      sync.Mutex // serializes WebSocket writes
+	mu           sync.Mutex
+	pending      map[string]*pendingRequest // requestID → pending
+	lastActivity atomic.Int64
+	activeReqs   atomic.Int32
+	evicted      atomic.Bool
+}
+
+type pendingRequest struct {
+	responseCh chan *ProxyResponse
+	bodyW      *io.PipeWriter
+	mu         sync.Mutex
+	done       bool
+}
+
+// NewSession creates a tunnel session over conn.
+func NewSession(conn *websocket.Conn, logger *log.Logger, idleTimeout time.Duration, maxConcurrent int) *Session {
+	ctx, cancel := context.WithCancel(context.Background())
+	return &Session{
+		conn:          conn,
+		ctx:           ctx,
+		cancel:        cancel,
+		logger:        logger,
+		idleTimeout:   idleTimeout,
+		maxConcurrent: maxConcurrent,
+		pending:       make(map[string]*pendingRequest),
+	}
+}
+
+// Close terminates the session and all pending requests.
+func (s *Session) Close() {
+	s.cancel()
+}
+
+// CloseEvicted closes the session because a newer client claimed the
+// subdomain. The WebSocket is closed with StatusGoingAway so the
+// client knows not to reconnect.
+func (s *Session) CloseEvicted() {
+	s.evicted.Store(true)
+	s.Close()
+}
+
+// Subprotocol runs the session read loop until the WebSocket closes
+// or the session context is cancelled. It must be called exactly once
+// per session after the hello handshake completes.
+func (s *Session) Subprotocol() error {
+	defer s.cancel()
+	defer func() {
+		code := websocket.StatusNormalClosure
+		reason := ""
+		if s.evicted.Load() {
+			code = websocket.StatusGoingAway
+			reason = "replaced by newer client"
+		}
+		s.conn.Close(code, reason)
+	}()
+	defer s.cleanupPending()
+
+	s.lastActivity.Store(time.Now().UnixNano())
+
+	if s.idleTimeout > 0 {
+		go s.pingLoop()
+		go s.idleCheckLoop()
+	}
+
+	for {
+		typ, data, err := s.conn.Read(s.ctx)
+		if err != nil {
+			if errors.Is(err, context.Canceled) {
+				return nil
+			}
+			return fmt.Errorf("read tunnel message: %w", err)
+		}
+		s.lastActivity.Store(time.Now().UnixNano())
+
+		switch typ {
+		case websocket.MessageText:
+			if err := s.handleText(data); err != nil {
+				s.logger.Printf("tunnel message error: %v", err)
+			}
+		case websocket.MessageBinary:
+			if err := s.handleBinary(data); err != nil {
+				s.logger.Printf("tunnel binary error: %v", err)
+			}
+		}
+	}
+}
+
+// Forward submits an HTTP request to the tunnel client and waits for
+// the proxied response. maxBody limits the request body size read from
+// the caller; set to 0 to use no limit.
+func (s *Session) Forward(ctx context.Context, r *http.Request, maxBody int64) (*ProxyResponse, error) {
+	current := s.activeReqs.Add(1)
+	if int(current) > s.maxConcurrent {
+		s.activeReqs.Add(-1)
+		return nil, ErrTooManyConcurrent
+	}
+	defer s.activeReqs.Add(-1)
+
+	requestID := uuid.New().String()
+
+	pr := &pendingRequest{
+		responseCh: make(chan *ProxyResponse, 1),
+	}
+
+	s.mu.Lock()
+	s.pending[requestID] = pr
+	s.mu.Unlock()
+
+	// Build and send request_start.
+	reqStart := RequestStartMessage{
+		Type:      TypeRequestStart,
+		RequestID: requestID,
+		Method:    r.Method,
+		Path:      r.URL.RequestURI(),
+		Headers:   cloneHeaders(r.Header),
+	}
+	if err := s.writeJSON(ctx, reqStart); err != nil {
+		return nil, fmt.Errorf("send request_start: %w", err)
+	}
+
+	// Stream request body.
+	var bodyReader io.Reader = r.Body
+	if maxBody > 0 {
+		bodyReader = io.LimitReader(r.Body, maxBody)
+	}
+
+	buf := make([]byte, 32*1024)
+	bodyDone := false
+	for !bodyDone {
+		n, err := bodyReader.Read(buf)
+		if n > 0 {
+			if werr := s.writeBodyChunk(ctx, requestID, buf[:n]); werr != nil {
+				return nil, fmt.Errorf("send body chunk: %w", werr)
+			}
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				bodyDone = true
+			} else {
+				return nil, fmt.Errorf("read request body: %w", err)
+			}
+		}
+	}
+
+	// Send request_end.
+	reqEnd := RequestEndMessage{
+		Type:      TypeRequestEnd,
+		RequestID: requestID,
+	}
+	if err := s.writeJSON(ctx, reqEnd); err != nil {
+		return nil, fmt.Errorf("send request_end: %w", err)
+	}
+
+	// Wait for response or cancellation.
+	select {
+	case resp := <-pr.responseCh:
+		return resp, nil
+	case <-ctx.Done():
+		// Caller cancelled; tell the client to abort.
+		_ = s.writeJSON(context.WithoutCancel(ctx), AbortMessage{
+			Type:      TypeAbort,
+			RequestID: requestID,
+		})
+		return nil, ctx.Err()
+	case <-s.ctx.Done():
+		return nil, errors.New("tunnel disconnected")
+	}
+}
+
+func (s *Session) handleText(data []byte) error {
+	var base struct {
+		Type string `json:"type"`
+	}
+	if err := json.Unmarshal(data, &base); err != nil {
+		return fmt.Errorf("unmarshal message type: %w", err)
+	}
+
+	switch base.Type {
+	case TypeResponseStart:
+		var msg ResponseStartMessage
+		if err := json.Unmarshal(data, &msg); err != nil {
+			return fmt.Errorf("unmarshal response_start: %w", err)
+		}
+		s.handleResponseStart(&msg)
+
+	case TypeResponseEnd:
+		var msg ResponseEndMessage
+		if err := json.Unmarshal(data, &msg); err != nil {
+			return fmt.Errorf("unmarshal response_end: %w", err)
+		}
+		s.handleResponseEnd(&msg)
+
+	case TypeAbort:
+		var msg AbortMessage
+		if err := json.Unmarshal(data, &msg); err != nil {
+			return fmt.Errorf("unmarshal abort: %w", err)
+		}
+		s.handleAbort(&msg)
+
+	case TypePing:
+		_ = s.writeJSON(s.ctx, PongMessage{Type: TypePong})
+
+	case TypePong:
+		// No-op for now; could be used for latency tracking.
+
+	default:
+		// Unknown message type — ignore for forward compatibility.
+	}
+
+	return nil
+}
+
+func (s *Session) handleResponseStart(msg *ResponseStartMessage) {
+	s.mu.Lock()
+	pr, ok := s.pending[msg.RequestID]
+	s.mu.Unlock()
+	if !ok {
+		return
+	}
+
+	bodyR, bodyW := io.Pipe()
+
+	pr.mu.Lock()
+	pr.bodyW = bodyW
+	pr.mu.Unlock()
+
+	resp := &ProxyResponse{
+		Status: msg.Status,
+		Header: toHTTPHeader(msg.Headers),
+		Body:   bodyR,
+	}
+
+	select {
+	case pr.responseCh <- resp:
+	case <-s.ctx.Done():
+	}
+}
+
+func (s *Session) handleResponseEnd(msg *ResponseEndMessage) {
+	s.closePendingBody(msg.RequestID)
+	s.mu.Lock()
+	delete(s.pending, msg.RequestID)
+	s.mu.Unlock()
+}
+
+func (s *Session) handleAbort(msg *AbortMessage) {
+	s.closePendingBodyWithError(msg.RequestID, errors.New("client aborted request"))
+	s.mu.Lock()
+	delete(s.pending, msg.RequestID)
+	s.mu.Unlock()
+}
+
+func (s *Session) handleBinary(data []byte) error {
+	if len(data) < RequestIDLength {
+		return fmt.Errorf("binary frame too short: %d bytes", len(data))
+	}
+
+	requestID := string(data[:RequestIDLength]) //nolint:staticcheck // used in multiple map lookups
+	chunk := data[RequestIDLength:]
+
+	s.mu.Lock()
+	pr, ok := s.pending[requestID]
+	s.mu.Unlock()
+	if !ok {
+		return nil
+	}
+
+	pr.mu.Lock()
+	defer pr.mu.Unlock()
+	if pr.bodyW == nil || pr.done {
+		return nil
+	}
+
+	if len(chunk) > 0 {
+		if _, err := pr.bodyW.Write(chunk); err != nil {
+			return fmt.Errorf("write body chunk: %w", err)
+		}
+	}
+	return nil
+}
+
+func (s *Session) closePendingBody(requestID string) {
+	s.mu.Lock()
+	pr, ok := s.pending[requestID]
+	s.mu.Unlock()
+	if !ok {
+		return
+	}
+
+	pr.mu.Lock()
+	defer pr.mu.Unlock()
+	if pr.bodyW != nil && !pr.done {
+		pr.bodyW.Close()
+		pr.done = true
+	}
+}
+
+func (s *Session) closePendingBodyWithError(requestID string, err error) {
+	s.mu.Lock()
+	pr, ok := s.pending[requestID]
+	s.mu.Unlock()
+	if !ok {
+		return
+	}
+
+	pr.mu.Lock()
+	defer pr.mu.Unlock()
+	if pr.bodyW != nil && !pr.done {
+		pr.bodyW.CloseWithError(err)
+		pr.done = true
+	}
+}
+
+// writeJSON marshals v and sends it as a text frame.
+func (s *Session) writeJSON(ctx context.Context, v interface{}) error {
+	data, err := json.Marshal(v)
+	if err != nil {
+		return fmt.Errorf("marshal: %w", err)
+	}
+
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	return s.conn.Write(ctx, websocket.MessageText, data)
+}
+
+// writeBodyChunk sends a binary frame with the requestID prefix.
+func (s *Session) writeBodyChunk(ctx context.Context, requestID string, chunk []byte) error {
+	frame := make([]byte, RequestIDLength+len(chunk))
+	copy(frame, requestID)
+	copy(frame[RequestIDLength:], chunk)
+
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	return s.conn.Write(ctx, websocket.MessageBinary, frame)
+}
+
+func (s *Session) pingLoop() {
+	ticker := time.NewTicker(s.pingInterval())
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ticker.C:
+			if err := s.writeJSON(s.ctx, PingMessage{Type: TypePing}); err != nil {
+				return
+			}
+		case <-s.ctx.Done():
+			return
+		}
+	}
+}
+
+func (s *Session) idleCheckLoop() {
+	checkInterval := 10 * time.Second
+	if s.idleTimeout > 0 && s.idleTimeout < checkInterval {
+		checkInterval = s.idleTimeout
+	}
+	ticker := time.NewTicker(checkInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ticker.C:
+			if time.Since(s.lastActivityTime()) > s.idleTimeout {
+				s.logger.Printf("idle timeout, closing tunnel")
+				s.Close()
+				return
+			}
+		case <-s.ctx.Done():
+			return
+		}
+	}
+}
+
+func (s *Session) pingInterval() time.Duration {
+	const defaultPing = 30 * time.Second
+	if s.idleTimeout > 0 && s.idleTimeout/2 < defaultPing {
+		return s.idleTimeout / 2
+	}
+	return defaultPing
+}
+
+func (s *Session) lastActivityTime() time.Time {
+	return time.Unix(0, s.lastActivity.Load())
+}
+
+// cleanupPending closes all pending requests when the session ends.
+func (s *Session) cleanupPending() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for id, pr := range s.pending {
+		pr.mu.Lock()
+		if pr.bodyW != nil && !pr.done {
+			pr.bodyW.CloseWithError(errors.New("tunnel disconnected"))
+			pr.done = true
+		}
+		pr.mu.Unlock()
+		delete(s.pending, id)
+	}
+}
+
+// cloneHeaders creates a shallow copy of headers, stripping hop-by-hop
+// and tunnel-internal headers.
+func cloneHeaders(src http.Header) map[string][]string {
+	dst := make(map[string][]string, len(src))
+	for k, vv := range src {
+		if isHopByHop(k) {
+			continue
+		}
+		vv2 := make([]string, len(vv))
+		copy(vv2, vv)
+		dst[k] = vv2
+	}
+	return dst
+}
+
+func toHTTPHeader(src map[string][]string) http.Header {
+	if src == nil {
+		return http.Header{}
+	}
+	return http.Header(src)
+}
+
+func isHopByHop(key string) bool {
+	switch key {
+	case "Connection", "Keep-Alive", "Proxy-Authenticate",
+		"Proxy-Authorization", "TE", "Trailer",
+		"Transfer-Encoding", "Upgrade":
+		return true
+	}
+	return false
+}

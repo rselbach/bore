@@ -1,0 +1,95 @@
+package command
+
+import (
+	"context"
+	"flag"
+	"io"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+
+	hcli "github.com/hashicorp/cli"
+	"github.com/rselbach/bore/internal/client"
+)
+
+type clientConnectCommand struct {
+	ui     hcli.Ui
+	stderr io.Writer
+}
+
+func (c *clientConnectCommand) Run(args []string) int {
+	var serverURL, subdomain, localURL, token string
+	fs := flag.NewFlagSet("connect", flag.ContinueOnError)
+	fs.SetOutput(commandErrorWriter{ui: c.ui})
+	fs.StringVar(&serverURL, "server", "", "Bore server URL (e.g., https://dev.example.com)")
+	fs.StringVar(&subdomain, "subdomain", "", "Subdomain to claim")
+	fs.StringVar(&localURL, "local", "", "Local service URL (e.g., http://localhost:3000)")
+	fs.StringVar(&token, "token", os.Getenv("BORE_TOKEN"), "Client bearer token")
+
+	if err := fs.Parse(args); err != nil {
+		return 1
+	}
+
+	if serverURL == "" {
+		c.ui.Error("-server is required")
+		return 1
+	}
+	if subdomain == "" {
+		c.ui.Error("-subdomain is required")
+		return 1
+	}
+	if localURL == "" {
+		c.ui.Error("-local is required")
+		return 1
+	}
+	if token == "" {
+		c.ui.Error("-token is required (or set BORE_TOKEN env var)")
+		return 1
+	}
+
+	logger := newLogger(c.stderr)
+	cl, err := client.New(serverURL, subdomain, localURL, token, logger)
+	if err != nil {
+		c.ui.Error(err.Error())
+		return 1
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	c.ui.Output("Connecting to " + serverURL + " ...")
+	if err := cl.Run(ctx); err != nil {
+		c.ui.Error(err.Error())
+		return 1
+	}
+
+	return 0
+}
+
+func (c *clientConnectCommand) Synopsis() string {
+	return "Connect to a Bore tunnel server and expose a local service"
+}
+
+func (c *clientConnectCommand) Help() string {
+	return strings.TrimSpace(`
+Usage: bore connect [options]
+
+  Connects to a Bore tunnel server and exposes a local HTTP service to the
+  internet through the specified subdomain.
+
+Options:
+
+  -server string
+      Bore server URL (e.g., https://dev.example.com)
+
+  -subdomain string
+      Subdomain to claim (e.g., app)
+
+  -local string
+      Local service URL (e.g., http://localhost:3000)
+
+  -token string
+      Client bearer token. Defaults to the BORE_TOKEN environment variable.
+`)
+}

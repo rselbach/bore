@@ -1,0 +1,641 @@
+package server
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/coder/websocket"
+	"github.com/rselbach/bore/internal/auth"
+	"github.com/rselbach/bore/internal/client"
+	"github.com/rselbach/bore/internal/config"
+	"github.com/rselbach/bore/internal/tunnel"
+)
+
+func TestTunnelForwarding(t *testing.T) {
+	token := "bor_dev_integrationtesttoken"
+	tokenHash := auth.HashToken(token)
+
+	cfg := config.Default()
+	cfg.Server.BaseDomain = "dev.example.com"
+	cfg.Limits.RequestTimeout = "5s"
+	cfg.Clients = []config.ClientConfig{
+		{
+			Name:       "test",
+			TokenHash:  tokenHash,
+			Subdomains: []string{"app"},
+		},
+	}
+
+	srv, err := New(&cfg, log.New(io.Discard, "", 0))
+	if err != nil {
+		t.Fatalf("create server: %v", err)
+	}
+
+	httpSrv := httptest.NewServer(srv.Handler())
+	defer httpSrv.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// Connect tunnel client.
+	wsURL := "ws://" + httpSrv.Listener.Addr().String() + "/_bore/tunnel"
+	wsOpts := &websocket.DialOptions{
+		HTTPHeader: http.Header{
+			"Authorization": []string{"Bearer " + token},
+		},
+	}
+	conn, _, err := websocket.Dial(ctx, wsURL, wsOpts)
+	if err != nil {
+		t.Fatalf("dial tunnel: %v", err)
+	}
+	defer conn.Close(websocket.StatusNormalClosure, "")
+
+	// Send hello.
+	if err := writeJSON(ctx, conn, tunnel.HelloMessage{
+		Type:      tunnel.TypeHello,
+		Subdomain: "app",
+	}); err != nil {
+		t.Fatalf("send hello: %v", err)
+	}
+
+	// Read welcome.
+	var welcome tunnel.WelcomeMessage
+	if err := readJSON(ctx, conn, &welcome); err != nil {
+		t.Fatalf("read welcome: %v", err)
+	}
+	if welcome.Type != tunnel.TypeWelcome {
+		t.Fatalf("expected welcome, got %q", welcome.Type)
+	}
+
+	// Make proxy request in a goroutine.
+	respCh := make(chan *http.Response, 1)
+	errCh := make(chan error, 1)
+	go func() {
+		req, err := http.NewRequest("GET", httpSrv.URL+"/hello", nil)
+		if err != nil {
+			errCh <- err
+			return
+		}
+		req.Host = "app.dev.example.com"
+
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			errCh <- err
+			return
+		}
+		respCh <- resp
+	}()
+
+	// Read request_start from tunnel.
+	var reqStart tunnel.RequestStartMessage
+	if err := readJSON(ctx, conn, &reqStart); err != nil {
+		t.Fatalf("read request_start: %v", err)
+	}
+	if reqStart.Type != tunnel.TypeRequestStart {
+		t.Fatalf("expected request_start, got %q", reqStart.Type)
+	}
+	if reqStart.Method != "GET" {
+		t.Fatalf("method = %q, want GET", reqStart.Method)
+	}
+	if reqStart.Path != "/hello" {
+		t.Fatalf("path = %q, want /hello", reqStart.Path)
+	}
+	if reqStart.RequestID == "" {
+		t.Fatal("request_id is empty")
+	}
+
+	// Read request_end.
+	var reqEnd tunnel.RequestEndMessage
+	if err := readJSON(ctx, conn, &reqEnd); err != nil {
+		t.Fatalf("read request_end: %v", err)
+	}
+	if reqEnd.Type != tunnel.TypeRequestEnd {
+		t.Fatalf("expected request_end, got %q", reqEnd.Type)
+	}
+	if reqEnd.RequestID != reqStart.RequestID {
+		t.Fatalf("request_id mismatch: %q vs %q", reqEnd.RequestID, reqStart.RequestID)
+	}
+
+	// Send response.
+	if err := writeJSON(ctx, conn, tunnel.ResponseStartMessage{
+		Type:      tunnel.TypeResponseStart,
+		RequestID: reqStart.RequestID,
+		Status:    200,
+		Headers: map[string][]string{
+			"Content-Type": {"text/plain"},
+		},
+	}); err != nil {
+		t.Fatalf("send response_start: %v", err)
+	}
+
+	// Send body as binary frame.
+	bodyData := []byte("Hello from tunnel!")
+	frame := make([]byte, tunnel.RequestIDLength+len(bodyData))
+	copy(frame, reqStart.RequestID)
+	copy(frame[tunnel.RequestIDLength:], bodyData)
+	if err := conn.Write(ctx, websocket.MessageBinary, frame); err != nil {
+		t.Fatalf("send body: %v", err)
+	}
+
+	// Send response_end.
+	if err := writeJSON(ctx, conn, tunnel.ResponseEndMessage{
+		Type:      tunnel.TypeResponseEnd,
+		RequestID: reqStart.RequestID,
+	}); err != nil {
+		t.Fatalf("send response_end: %v", err)
+	}
+
+	// Get proxy response.
+	select {
+	case resp := <-respCh:
+		defer resp.Body.Close()
+		if resp.StatusCode != 200 {
+			t.Fatalf("status = %d, want 200", resp.StatusCode)
+		}
+		body, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatalf("read body: %v", err)
+		}
+		if string(body) != "Hello from tunnel!" {
+			t.Fatalf("body = %q, want %q", string(body), "Hello from tunnel!")
+		}
+	case err := <-errCh:
+		t.Fatalf("proxy request: %v", err)
+	case <-ctx.Done():
+		t.Fatal("timeout waiting for proxy response")
+	}
+}
+
+func TestProxyTunnelOffline(t *testing.T) {
+	cfg := config.Default()
+	cfg.Server.BaseDomain = "dev.example.com"
+	cfg.Clients = []config.ClientConfig{
+		{
+			Name:       "test",
+			TokenHash:  "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+			Subdomains: []string{"app"},
+		},
+	}
+
+	srv, err := New(&cfg, log.New(io.Discard, "", 0))
+	if err != nil {
+		t.Fatalf("create server: %v", err)
+	}
+
+	httpSrv := httptest.NewServer(srv.Handler())
+	defer httpSrv.Close()
+
+	req, err := http.NewRequest("GET", httpSrv.URL+"/hello", nil)
+	if err != nil {
+		t.Fatalf("create request: %v", err)
+	}
+	req.Host = "app.dev.example.com"
+
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("do request: %v", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusBadGateway {
+		t.Fatalf("status = %d, want 502", resp.StatusCode)
+	}
+}
+
+func TestProxyUnknownSubdomain(t *testing.T) {
+	cfg := config.Default()
+	cfg.Server.BaseDomain = "dev.example.com"
+	cfg.Clients = []config.ClientConfig{
+		{
+			Name:       "test",
+			TokenHash:  "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+			Subdomains: []string{"app"},
+		},
+	}
+
+	srv, err := New(&cfg, log.New(io.Discard, "", 0))
+	if err != nil {
+		t.Fatalf("create server: %v", err)
+	}
+
+	httpSrv := httptest.NewServer(srv.Handler())
+	defer httpSrv.Close()
+
+	req, err := http.NewRequest("GET", httpSrv.URL+"/hello", nil)
+	if err != nil {
+		t.Fatalf("create request: %v", err)
+	}
+	req.Host = "other.dev.example.com"
+
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("do request: %v", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("status = %d, want 404", resp.StatusCode)
+	}
+}
+
+func TestTunnelAuthRequired(t *testing.T) {
+	cfg := config.Default()
+	cfg.Server.BaseDomain = "dev.example.com"
+	cfg.Clients = []config.ClientConfig{
+		{
+			Name:       "test",
+			TokenHash:  "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+			Subdomains: []string{"app"},
+		},
+	}
+
+	srv, err := New(&cfg, log.New(io.Discard, "", 0))
+	if err != nil {
+		t.Fatalf("create server: %v", err)
+	}
+
+	httpSrv := httptest.NewServer(srv.Handler())
+	defer httpSrv.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	wsURL := "ws://" + httpSrv.Listener.Addr().String() + "/_bore/tunnel"
+	_, resp, err := websocket.Dial(ctx, wsURL, nil)
+	if err == nil {
+		t.Fatal("expected dial to fail without auth")
+	}
+	if resp == nil || resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("status = %d, want 401", resp.StatusCode)
+	}
+}
+
+func TestEndToEnd(t *testing.T) {
+	local := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		w.WriteHeader(200)
+		_, _ = w.Write([]byte("Hello from dev server!"))
+	}))
+	defer local.Close()
+
+	token := "bor_dev_endtoendtoken"
+	tokenHash := auth.HashToken(token)
+	cfg := config.Default()
+	cfg.Server.BaseDomain = "dev.example.com"
+	cfg.Limits.RequestTimeout = "5s"
+	cfg.Clients = []config.ClientConfig{
+		{
+			Name:       "test",
+			TokenHash:  tokenHash,
+			Subdomains: []string{"app"},
+		},
+	}
+
+	srv, err := New(&cfg, log.New(io.Discard, "", 0))
+	if err != nil {
+		t.Fatalf("create server: %v", err)
+	}
+	boreSrv := httptest.NewServer(srv.Handler())
+	defer boreSrv.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	clientDone := make(chan error, 1)
+	go func() {
+		cl, err := client.New(boreSrv.URL, "app", local.URL, token, log.New(io.Discard, "", 0))
+		if err != nil {
+			clientDone <- err
+			return
+		}
+		clientDone <- cl.Run(ctx)
+	}()
+
+	time.Sleep(100 * time.Millisecond)
+
+	req, err := http.NewRequest("GET", boreSrv.URL+"/hello", nil)
+	if err != nil {
+		t.Fatalf("create request: %v", err)
+	}
+	req.Host = "app.dev.example.com"
+
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("do request: %v", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != 200 {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read body: %v", err)
+	}
+
+	if string(body) != "Hello from dev server!" {
+		t.Fatalf("body = %q, want %q", string(body), "Hello from dev server!")
+	}
+
+	cancel()
+	select {
+	case <-clientDone:
+	case <-time.After(2 * time.Second):
+		t.Log("client goroutine did not exit cleanly")
+	}
+}
+
+func TestMaxConcurrentRequests(t *testing.T) {
+	block := make(chan struct{})
+	reqArrived := make(chan struct{}, 3)
+	local := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reqArrived <- struct{}{}
+		<-block
+		w.WriteHeader(200)
+	}))
+	defer local.Close()
+
+	token := "bor_dev_maxconcurrenttoken"
+	tokenHash := auth.HashToken(token)
+	cfg := config.Default()
+	cfg.Server.BaseDomain = "dev.example.com"
+	cfg.Limits.RequestTimeout = "5s"
+	cfg.Limits.MaxConcurrentRequestsPerTunnel = 2
+	cfg.Clients = []config.ClientConfig{
+		{
+			Name:       "test",
+			TokenHash:  tokenHash,
+			Subdomains: []string{"app"},
+		},
+	}
+
+	srv, err := New(&cfg, log.New(io.Discard, "", 0))
+	if err != nil {
+		t.Fatalf("create server: %v", err)
+	}
+	boreSrv := httptest.NewServer(srv.Handler())
+	defer boreSrv.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	clientDone := make(chan error, 1)
+	go func() {
+		cl, err := client.New(boreSrv.URL, "app", local.URL, token, log.New(io.Discard, "", 0))
+		if err != nil {
+			clientDone <- err
+			return
+		}
+		clientDone <- cl.Run(ctx)
+	}()
+
+	time.Sleep(100 * time.Millisecond)
+
+	statusCodes := make([]int, 3)
+	var wg sync.WaitGroup
+
+	// Request 0 — blocks at local server.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		req, _ := http.NewRequest("GET", boreSrv.URL+"/slow", nil)
+		req.Host = "app.dev.example.com"
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			statusCodes[0] = -1
+			return
+		}
+		defer resp.Body.Close()
+		statusCodes[0] = resp.StatusCode
+	}()
+	<-reqArrived
+
+	// Request 1 — blocks at local server.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		req, _ := http.NewRequest("GET", boreSrv.URL+"/slow", nil)
+		req.Host = "app.dev.example.com"
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			statusCodes[1] = -1
+			return
+		}
+		defer resp.Body.Close()
+		statusCodes[1] = resp.StatusCode
+	}()
+	<-reqArrived
+
+	// Request 2 — should be rejected because tunnel is at capacity.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		req, _ := http.NewRequest("GET", boreSrv.URL+"/slow", nil)
+		req.Host = "app.dev.example.com"
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			statusCodes[2] = -1
+			return
+		}
+		defer resp.Body.Close()
+		statusCodes[2] = resp.StatusCode
+	}()
+
+	// Give the 3rd request time to be rejected.
+	time.Sleep(100 * time.Millisecond)
+
+	// Unblock the first two.
+	close(block)
+	wg.Wait()
+
+	var okCount, tooManyCount int
+	for _, code := range statusCodes {
+		switch code {
+		case 200:
+			okCount++
+		case 503:
+			tooManyCount++
+		default:
+			t.Fatalf("unexpected status code: %d", code)
+		}
+	}
+	if okCount != 2 {
+		t.Fatalf("got %d 200s, want 2", okCount)
+	}
+	if tooManyCount != 1 {
+		t.Fatalf("got %d 503s, want 1", tooManyCount)
+	}
+
+	cancel()
+	select {
+	case <-clientDone:
+	case <-time.After(2 * time.Second):
+		t.Log("client goroutine did not exit cleanly")
+	}
+}
+
+func TestPostBodyForwarding(t *testing.T) {
+	var echoBody []byte
+	local := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		echoBody = body
+		w.Header().Set("Content-Type", r.Header.Get("Content-Type"))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(body)
+	}))
+	defer local.Close()
+
+	token := "bor_dev_posttesttoken"
+	tokenHash := auth.HashToken(token)
+	cfg := config.Default()
+	cfg.Server.BaseDomain = "dev.example.com"
+	cfg.Limits.RequestTimeout = "5s"
+	cfg.Clients = []config.ClientConfig{
+		{
+			Name:       "test",
+			TokenHash:  tokenHash,
+			Subdomains: []string{"app"},
+		},
+	}
+
+	srv, err := New(&cfg, log.New(io.Discard, "", 0))
+	if err != nil {
+		t.Fatalf("create server: %v", err)
+	}
+	boreSrv := httptest.NewServer(srv.Handler())
+	defer boreSrv.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	clientDone := make(chan error, 1)
+	go func() {
+		cl, err := client.New(boreSrv.URL, "app", local.URL, token, log.New(io.Discard, "", 0))
+		if err != nil {
+			clientDone <- err
+			return
+		}
+		clientDone <- cl.Run(ctx)
+	}()
+
+	time.Sleep(100 * time.Millisecond)
+
+	sendBody := `{"user":"Troy Barnes","school":"Greendale Community College","mascot":"Human Being"}`
+	req, err := http.NewRequest("POST", boreSrv.URL+"/echo", strings.NewReader(sendBody))
+	if err != nil {
+		t.Fatalf("create request: %v", err)
+	}
+	req.Host = "app.dev.example.com"
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("do request: %v", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read body: %v", err)
+	}
+
+	if string(body) != sendBody {
+		t.Fatalf("body = %q, want %q", string(body), sendBody)
+	}
+
+	if string(echoBody) != sendBody {
+		t.Fatalf("echo body = %q, want %q", string(echoBody), sendBody)
+	}
+
+	cancel()
+	select {
+	case <-clientDone:
+	case <-time.After(2 * time.Second):
+		t.Log("client goroutine did not exit cleanly")
+	}
+}
+
+func TestCheckEndpoint(t *testing.T) {
+	cfg := config.Default()
+	cfg.Server.BaseDomain = "dev.example.com"
+	cfg.Clients = []config.ClientConfig{
+		{
+			Name:       "test",
+			TokenHash:  "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+			Subdomains: []string{"app"},
+		},
+	}
+
+	srv, err := New(&cfg, log.New(io.Discard, "", 0))
+	if err != nil {
+		t.Fatalf("create server: %v", err)
+	}
+	boreSrv := httptest.NewServer(srv.Handler())
+	defer boreSrv.Close()
+
+	tests := []struct {
+		name   string
+		domain string
+		want   int
+	}{
+		{name: "valid subdomain", domain: "app.dev.example.com", want: http.StatusOK},
+		{name: "valid subdomain with port", domain: "app.dev.example.com:443", want: http.StatusOK},
+		{name: "unconfigured subdomain", domain: "other.dev.example.com", want: http.StatusForbidden},
+		{name: "empty domain", domain: "", want: http.StatusBadRequest},
+		{name: "base domain", domain: "dev.example.com", want: http.StatusForbidden},
+		{name: "different domain", domain: "other.com", want: http.StatusForbidden},
+		{name: "nested subdomain", domain: "one.two.dev.example.com", want: http.StatusForbidden},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			u := boreSrv.URL + "/_bore/tls_check?domain=" + tc.domain
+			resp, err := http.Get(u)
+			if err != nil {
+				t.Fatalf("http.Get: %v", err)
+			}
+			defer resp.Body.Close()
+
+			if resp.StatusCode != tc.want {
+				t.Fatalf("status = %d, want %d", resp.StatusCode, tc.want)
+			}
+		})
+	}
+}
+
+func readJSON(ctx context.Context, conn *websocket.Conn, v any) error {
+	typ, data, err := conn.Read(ctx)
+	if err != nil {
+		return err
+	}
+	if typ != websocket.MessageText {
+		return fmt.Errorf("expected text message, got %v", typ)
+	}
+	return json.Unmarshal(data, v)
+}
+
+func writeJSON(ctx context.Context, conn *websocket.Conn, v any) error {
+	data, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	return conn.Write(ctx, websocket.MessageText, data)
+}
