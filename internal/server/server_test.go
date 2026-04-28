@@ -18,6 +18,18 @@ import (
 	"github.com/rselbach/bore/internal/tunnel"
 )
 
+func waitForTunnel(t *testing.T, srv *Server, subdomain string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if srv.registry.Has(subdomain) {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for tunnel %q to connect", subdomain)
+}
+
 func TestTunnelForwarding(t *testing.T) {
 	token := "bor_dev_integrationtesttoken"
 	tokenHash := auth.HashToken(token)
@@ -478,7 +490,7 @@ func TestEndToEnd(t *testing.T) {
 		clientDone <- cl.Run(ctx)
 	}()
 
-	time.Sleep(100 * time.Millisecond)
+	waitForTunnel(t, srv, "app")
 
 	req, err := http.NewRequest("GET", boreSrv.URL+"/hello", nil)
 	if err != nil {
@@ -553,7 +565,7 @@ func TestEndToEndWithCustomControlPath(t *testing.T) {
 		clientDone <- cl.Run(ctx)
 	}()
 
-	time.Sleep(100 * time.Millisecond)
+	waitForTunnel(t, srv, "app")
 
 	req, err := http.NewRequest("GET", boreSrv.URL+"/hello", nil)
 	if err != nil {
@@ -620,7 +632,7 @@ func TestQueryStringForwarding(t *testing.T) {
 		clientDone <- cl.Run(ctx)
 	}()
 
-	time.Sleep(100 * time.Millisecond)
+	waitForTunnel(t, srv, "app")
 
 	req, err := http.NewRequest("GET", boreSrv.URL+"/search?q=hello%20world&tag=a%2Fb", nil)
 	if err != nil {
@@ -702,7 +714,7 @@ func TestLocalRedirectIsForwarded(t *testing.T) {
 		clientDone <- cl.Run(ctx)
 	}()
 
-	time.Sleep(100 * time.Millisecond)
+	waitForTunnel(t, srv, "app")
 
 	req, err := http.NewRequest("GET", boreSrv.URL+"/redirect", nil)
 	if err != nil {
@@ -786,7 +798,7 @@ func TestMaxConcurrentRequests(t *testing.T) {
 		clientDone <- cl.Run(ctx)
 	}()
 
-	time.Sleep(100 * time.Millisecond)
+	waitForTunnel(t, srv, "app")
 
 	statusCodes := make([]int, 3)
 	var wg sync.WaitGroup
@@ -824,9 +836,11 @@ func TestMaxConcurrentRequests(t *testing.T) {
 	<-reqArrived
 
 	// Request 2 — should be rejected because tunnel is at capacity.
+	thirdDone := make(chan struct{})
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
+		defer close(thirdDone)
 		req, _ := http.NewRequest("GET", boreSrv.URL+"/slow", nil)
 		req.Host = "app.dev.example.com"
 		resp, err := http.DefaultClient.Do(req)
@@ -838,8 +852,7 @@ func TestMaxConcurrentRequests(t *testing.T) {
 		statusCodes[2] = resp.StatusCode
 	}()
 
-	// Give the 3rd request time to be rejected.
-	time.Sleep(100 * time.Millisecond)
+	<-thirdDone
 
 	// Unblock the first two.
 	close(block)
@@ -1142,7 +1155,7 @@ func TestPostBodyForwarding(t *testing.T) {
 		clientDone <- cl.Run(ctx)
 	}()
 
-	time.Sleep(100 * time.Millisecond)
+	waitForTunnel(t, srv, "app")
 
 	sendBody := `{"user":"Troy Barnes","school":"Greendale Community College","mascot":"Human Being"}`
 	req, err := http.NewRequest("POST", boreSrv.URL+"/echo", strings.NewReader(sendBody))
@@ -1225,7 +1238,7 @@ func TestMaxRequestBodyRejectsContentLength(t *testing.T) {
 		clientDone <- cl.Run(ctx)
 	}()
 
-	time.Sleep(100 * time.Millisecond)
+	waitForTunnel(t, srv, "app")
 
 	req, err := http.NewRequest("POST", boreSrv.URL+"/upload", strings.NewReader("0123456789"))
 	if err != nil {
@@ -1298,7 +1311,7 @@ func TestMaxRequestBodyRejectsStreamingBody(t *testing.T) {
 		clientDone <- cl.Run(ctx)
 	}()
 
-	time.Sleep(100 * time.Millisecond)
+	waitForTunnel(t, srv, "app")
 
 	req, err := http.NewRequest("POST", boreSrv.URL+"/upload", io.NopCloser(strings.NewReader("0123456789")))
 	if err != nil {

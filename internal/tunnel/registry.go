@@ -39,6 +39,14 @@ func (r *Registry) Lookup(subdomain string) *Session {
 	return r.sessions[subdomain]
 }
 
+// Has reports whether an active tunnel is registered for subdomain.
+func (r *Registry) Has(subdomain string) bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	_, ok := r.sessions[subdomain]
+	return ok
+}
+
 // Remove deletes the session for subdomain if it matches s.
 func (r *Registry) Remove(subdomain string, s *Session) {
 	r.mu.Lock()
