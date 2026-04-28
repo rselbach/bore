@@ -515,6 +515,83 @@ func TestEndToEnd(t *testing.T) {
 	}
 }
 
+func TestQueryStringForwarding(t *testing.T) {
+	queryCh := make(chan string, 1)
+	local := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		queryCh <- r.URL.RawQuery
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer local.Close()
+
+	token := "bor_dev_querystring"
+	tokenHash := auth.HashToken(token)
+	cfg := config.Default()
+	cfg.Server.BaseDomain = "dev.example.com"
+	cfg.Limits.RequestTimeout = "5s"
+	cfg.Clients = []config.ClientConfig{
+		{
+			Name:       "test",
+			TokenHash:  tokenHash,
+			Subdomains: []string{"app"},
+		},
+	}
+
+	srv, err := New(&cfg, log.New(io.Discard, "", 0))
+	if err != nil {
+		t.Fatalf("create server: %v", err)
+	}
+	boreSrv := httptest.NewServer(srv.Handler())
+	defer boreSrv.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	clientDone := make(chan error, 1)
+	go func() {
+		cl, err := client.New(boreSrv.URL, "app", local.URL, token, log.New(io.Discard, "", 0))
+		if err != nil {
+			clientDone <- err
+			return
+		}
+		clientDone <- cl.Run(ctx)
+	}()
+
+	time.Sleep(100 * time.Millisecond)
+
+	req, err := http.NewRequest("GET", boreSrv.URL+"/search?q=hello%20world&tag=a%2Fb", nil)
+	if err != nil {
+		t.Fatalf("create request: %v", err)
+	}
+	req.Host = "app.dev.example.com"
+
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("do request: %v", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("status = %d, want 204", resp.StatusCode)
+	}
+
+	select {
+	case got := <-queryCh:
+		want := "q=hello%20world&tag=a%2Fb"
+		if got != want {
+			t.Fatalf("query = %q, want %q", got, want)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timeout waiting for local request")
+	}
+
+	cancel()
+	select {
+	case <-clientDone:
+	case <-time.After(2 * time.Second):
+		t.Log("client goroutine did not exit cleanly")
+	}
+}
+
 func TestMaxConcurrentRequests(t *testing.T) {
 	block := make(chan struct{})
 	reqArrived := make(chan struct{}, 3)

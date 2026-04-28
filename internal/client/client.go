@@ -270,7 +270,12 @@ func (c *Client) handleRequest(ctx context.Context, msg *tunnel.RequestStartMess
 		rs.mu.Unlock()
 	}()
 
-	localURL := c.localBase.ResolveReference(&url.URL{Path: msg.Path})
+	localURL, err := c.localURLForRequest(msg.Path)
+	if err != nil {
+		c.logger.Printf("invalid tunneled request path %q: %v", msg.Path, err)
+		c.sendErrorResponse(ctx, msg.RequestID, http.StatusBadGateway)
+		return
+	}
 
 	req, err := http.NewRequestWithContext(ctx, msg.Method, localURL.String(), bodyR)
 	if err != nil {
@@ -334,6 +339,23 @@ func (c *Client) handleRequest(ctx context.Context, msg *tunnel.RequestStartMess
 	}); err != nil {
 		c.logger.Printf("send response_end: %v", err)
 	}
+}
+
+func (c *Client) localURLForRequest(requestURI string) (*url.URL, error) {
+	u, err := url.ParseRequestURI(requestURI)
+	if err != nil {
+		return nil, err
+	}
+	if u.IsAbs() || u.Host != "" {
+		return nil, fmt.Errorf("absolute request URI is not supported")
+	}
+
+	return c.localBase.ResolveReference(&url.URL{
+		Path:       u.Path,
+		RawPath:    u.RawPath,
+		RawQuery:   u.RawQuery,
+		ForceQuery: u.ForceQuery,
+	}), nil
 }
 
 func (c *Client) sendErrorResponse(ctx context.Context, requestID string, status int) {
