@@ -61,9 +61,11 @@ type pendingRequest struct {
 	errorCh    chan error
 	release    func()
 	bodyW      *io.PipeWriter
+	chunks     chan []byte
 	mu         sync.Mutex
 	done       bool
 	started    bool
+	closeErr   error
 }
 
 // NewSession creates a tunnel session over conn.
@@ -371,8 +373,10 @@ func (s *Session) handleResponseStart(msg *ResponseStartMessage) {
 	}
 	bodyR, bodyW := io.Pipe()
 	pr.bodyW = bodyW
+	pr.chunks = make(chan []byte, StreamChunkQueueDepth)
 	pr.started = true
 	pr.mu.Unlock()
+	go pr.writeBodyChunks()
 
 	resp := &ProxyResponse{
 		Status: msg.Status,
@@ -425,26 +429,29 @@ func (s *Session) handleBinary(data []byte) error {
 	}
 
 	chunk := data[RequestIDLength:]
+	requestID := string(data[:RequestIDLength])
 
 	s.mu.Lock()
-	pr, ok := s.pending[string(data[:RequestIDLength])]
+	pr, ok := s.pending[requestID]
 	s.mu.Unlock()
 	if !ok {
 		return nil
 	}
 
-	pr.mu.Lock()
-	defer pr.mu.Unlock()
-	if pr.bodyW == nil || pr.done {
+	if len(chunk) == 0 {
 		return nil
 	}
 
-	if len(chunk) > 0 {
-		if _, err := pr.bodyW.Write(chunk); err != nil {
-			return fmt.Errorf("write body chunk: %w", err)
-		}
+	chunkCopy := append([]byte(nil), chunk...)
+	if pr.enqueueChunk(chunkCopy) {
+		return nil
 	}
-	return nil
+
+	err := errors.New("response body stream is not being consumed")
+	if s.removePending(requestID, err) {
+		s.sendAbort(requestID)
+	}
+	return err
 }
 
 func (s *Session) removePending(requestID string, err error) bool {
@@ -473,13 +480,56 @@ func (s *Session) removePending(requestID string, err error) bool {
 	if pr.bodyW == nil || pr.done {
 		return true
 	}
-	if err != nil {
-		pr.bodyW.CloseWithError(err)
-	} else {
-		pr.bodyW.Close()
-	}
 	pr.done = true
+	pr.closeErr = err
+	if pr.chunks != nil {
+		close(pr.chunks)
+		return true
+	}
+	if err != nil {
+		_ = pr.bodyW.CloseWithError(err)
+	} else {
+		_ = pr.bodyW.Close()
+	}
 	return true
+}
+
+func (pr *pendingRequest) enqueueChunk(chunk []byte) bool {
+	pr.mu.Lock()
+	defer pr.mu.Unlock()
+	if pr.chunks == nil || pr.done {
+		return true
+	}
+	select {
+	case pr.chunks <- chunk:
+		return true
+	default:
+		pr.done = true
+		pr.closeErr = errors.New("response body stream is not being consumed")
+		close(pr.chunks)
+		return false
+	}
+}
+
+func (pr *pendingRequest) writeBodyChunks() {
+	for chunk := range pr.chunks {
+		if _, err := pr.bodyW.Write(chunk); err != nil {
+			pr.mu.Lock()
+			pr.done = true
+			pr.closeErr = err
+			pr.mu.Unlock()
+			return
+		}
+	}
+
+	pr.mu.Lock()
+	err := pr.closeErr
+	pr.mu.Unlock()
+	if err != nil {
+		_ = pr.bodyW.CloseWithError(err)
+		return
+	}
+	_ = pr.bodyW.Close()
 }
 
 func (s *Session) sendAbort(requestID string) {

@@ -39,8 +39,10 @@ type requestState struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 	bodyW  *io.PipeWriter
+	chunks chan []byte
 	mu     sync.Mutex
 	closed bool
+	err    error
 }
 
 // New creates a tunnel client.
@@ -196,10 +198,12 @@ func (c *Client) handleText(ctx context.Context, data []byte) error {
 			ctx:    reqCtx,
 			cancel: cancel,
 			bodyW:  bodyW,
+			chunks: make(chan []byte, tunnel.StreamChunkQueueDepth),
 		}
 		c.mu.Lock()
 		c.pending[msg.RequestID] = rs
 		c.mu.Unlock()
+		go rs.writeBodyChunks()
 		go c.handleRequest(reqCtx, &msg, bodyR, rs)
 
 	case tunnel.TypeRequestEnd:
@@ -238,17 +242,74 @@ func (c *Client) handleBinary(data []byte) error {
 		return nil
 	}
 
+	if len(chunk) == 0 {
+		return nil
+	}
+
+	chunkCopy := append([]byte(nil), chunk...)
+	if rs.enqueueChunk(chunkCopy) {
+		return nil
+	}
+
+	rs.cancel()
+	return fmt.Errorf("request body stream is not being consumed")
+}
+
+func (rs *requestState) enqueueChunk(chunk []byte) bool {
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	if rs.chunks == nil || rs.closed {
+		return true
+	}
+	select {
+	case rs.chunks <- chunk:
+		return true
+	default:
+		rs.closed = true
+		rs.err = errors.New("request body stream is not being consumed")
+		close(rs.chunks)
+		return false
+	}
+}
+
+func (rs *requestState) closeBody(err error) {
 	rs.mu.Lock()
 	defer rs.mu.Unlock()
 	if rs.closed {
-		return nil
+		return
 	}
-	if len(chunk) > 0 {
+	rs.closed = true
+	rs.err = err
+	if rs.chunks != nil {
+		close(rs.chunks)
+		return
+	}
+	if err != nil {
+		_ = rs.bodyW.CloseWithError(err)
+		return
+	}
+	_ = rs.bodyW.Close()
+}
+
+func (rs *requestState) writeBodyChunks() {
+	for chunk := range rs.chunks {
 		if _, err := rs.bodyW.Write(chunk); err != nil {
-			return fmt.Errorf("write body chunk: %w", err)
+			rs.mu.Lock()
+			rs.closed = true
+			rs.err = err
+			rs.mu.Unlock()
+			return
 		}
 	}
-	return nil
+
+	rs.mu.Lock()
+	err := rs.err
+	rs.mu.Unlock()
+	if err != nil {
+		_ = rs.bodyW.CloseWithError(err)
+		return
+	}
+	_ = rs.bodyW.Close()
 }
 
 func (c *Client) handleRequestEnd(msg *tunnel.RequestEndMessage) {
@@ -259,12 +320,7 @@ func (c *Client) handleRequestEnd(msg *tunnel.RequestEndMessage) {
 		return
 	}
 
-	rs.mu.Lock()
-	defer rs.mu.Unlock()
-	if !rs.closed {
-		rs.bodyW.Close()
-		rs.closed = true
-	}
+	rs.closeBody(nil)
 }
 
 func (c *Client) handleAbort(msg *tunnel.AbortMessage) {
@@ -274,6 +330,7 @@ func (c *Client) handleAbort(msg *tunnel.AbortMessage) {
 	if !ok {
 		return
 	}
+	rs.closeBody(errors.New("server aborted request"))
 	rs.cancel()
 }
 
@@ -282,12 +339,7 @@ func (c *Client) handleRequest(ctx context.Context, msg *tunnel.RequestStartMess
 		c.mu.Lock()
 		delete(c.pending, msg.RequestID)
 		c.mu.Unlock()
-		rs.mu.Lock()
-		if !rs.closed {
-			rs.bodyW.Close()
-			rs.closed = true
-		}
-		rs.mu.Unlock()
+		rs.closeBody(nil)
 	}()
 
 	localURL, err := c.localURLForRequest(msg.Path)

@@ -125,6 +125,9 @@ const (
 	// RequestIDLength is the byte length of a UUID string used as the prefix
 	// on binary body frames.
 	RequestIDLength = 36
+	// StreamChunkQueueDepth bounds per-request body buffering so one stalled
+	// stream cannot block the whole tunnel read loop.
+	StreamChunkQueueDepth = 16
 )
 
 func ValidateResponseStart(msg *ResponseStartMessage) error {

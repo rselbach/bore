@@ -2,6 +2,7 @@ package tunnel_test
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"log"
 	"net/http"
@@ -340,5 +341,91 @@ func TestSessionForwardTimesOutSlowRequestBody(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for Forward to reject slow body")
+	}
+}
+
+func TestSessionStalledResponseBodyDoesNotBlockReadLoop(t *testing.T) {
+	sess, client, cancel := newSessionPair(t, 0, 32)
+	defer cancel()
+
+	waitSessionReady(t, client)
+
+	respCh := make(chan *tunnel.ProxyResponse, 1)
+	errCh := make(chan error, 1)
+	go func() {
+		req, _ := http.NewRequest("GET", "http://app.dev.example.com/", http.NoBody)
+		resp, err := sess.Forward(context.Background(), req, 0)
+		if err != nil {
+			errCh <- err
+			return
+		}
+		respCh <- resp
+	}()
+
+	var reqStart tunnel.RequestStartMessage
+	if err := tunnel.ReadJSON(context.Background(), client, &reqStart); err != nil {
+		t.Fatalf("read request_start: %v", err)
+	}
+	var reqEnd tunnel.RequestEndMessage
+	if err := tunnel.ReadJSON(context.Background(), client, &reqEnd); err != nil {
+		t.Fatalf("read request_end: %v", err)
+	}
+	if reqEnd.RequestID != reqStart.RequestID {
+		t.Fatalf("request_id mismatch: %q vs %q", reqEnd.RequestID, reqStart.RequestID)
+	}
+
+	if err := tunnel.WriteJSON(context.Background(), client, tunnel.ResponseStartMessage{
+		Type:      tunnel.TypeResponseStart,
+		RequestID: reqStart.RequestID,
+		Status:    http.StatusOK,
+	}); err != nil {
+		t.Fatalf("send response_start: %v", err)
+	}
+
+	var resp *tunnel.ProxyResponse
+	select {
+	case resp = <-respCh:
+		defer resp.Body.Close()
+	case err := <-errCh:
+		t.Fatalf("Forward returned error: %v", err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for response")
+	}
+
+	for i := 0; i < tunnel.StreamChunkQueueDepth+2; i++ {
+		frame := make([]byte, tunnel.RequestIDLength+1)
+		copy(frame, reqStart.RequestID)
+		frame[tunnel.RequestIDLength] = byte(i)
+		writeCtx, writeCancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+		err := client.Write(writeCtx, websocket.MessageBinary, frame)
+		writeCancel()
+		if err != nil {
+			t.Fatalf("send body frame %d: %v", i, err)
+		}
+	}
+
+	if err := tunnel.WriteJSON(context.Background(), client, tunnel.PingMessage{Type: tunnel.TypePing}); err != nil {
+		t.Fatalf("send ping: %v", err)
+	}
+
+	readCtx, readCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer readCancel()
+	for {
+		typ, data, err := client.Read(readCtx)
+		if err != nil {
+			t.Fatalf("read after stalled body: %v", err)
+		}
+		if typ != websocket.MessageText {
+			continue
+		}
+		var base struct {
+			Type string `json:"type"`
+		}
+		if err := json.Unmarshal(data, &base); err != nil {
+			t.Fatalf("unmarshal message type: %v", err)
+		}
+		if base.Type == tunnel.TypePong {
+			return
+		}
 	}
 }
