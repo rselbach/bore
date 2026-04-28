@@ -177,7 +177,9 @@ func (c *Config) VerifyToken(token string) (subdomains []string, ok bool) {
 	for i := range c.Clients {
 		client := &c.Clients[i]
 		if client.verifyToken(token) {
-			return client.Subdomains, true
+			subs := make([]string, len(client.Subdomains))
+			copy(subs, client.Subdomains)
+			return subs, true
 		}
 	}
 	return nil, false
