@@ -348,11 +348,10 @@ func (s *Session) handleBinary(data []byte) error {
 		return fmt.Errorf("binary frame too short: %d bytes", len(data))
 	}
 
-	requestID := string(data[:RequestIDLength]) //nolint:staticcheck // used in multiple map lookups
 	chunk := data[RequestIDLength:]
 
 	s.mu.Lock()
-	pr, ok := s.pending[requestID]
+	pr, ok := s.pending[string(data[:RequestIDLength])]
 	s.mu.Unlock()
 	if !ok {
 		return nil

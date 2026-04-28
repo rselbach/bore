@@ -226,11 +226,10 @@ func (c *Client) handleBinary(data []byte) error {
 	if len(data) < tunnel.RequestIDLength {
 		return fmt.Errorf("binary frame too short: %d bytes", len(data))
 	}
-	requestID := string(data[:tunnel.RequestIDLength]) //nolint:staticcheck // explicit conversion needed for map key
 	chunk := data[tunnel.RequestIDLength:]
 
 	c.mu.Lock()
-	rs, ok := c.pending[requestID]
+	rs, ok := c.pending[string(data[:tunnel.RequestIDLength])]
 	c.mu.Unlock()
 	if !ok {
 		return nil
