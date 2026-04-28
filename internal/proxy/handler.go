@@ -136,7 +136,7 @@ func withContextBody(ctx context.Context, body io.ReadCloser) io.ReadCloser {
 		body: body,
 	}
 	wrapped.stop = context.AfterFunc(ctx, func() {
-		_ = wrapped.Close()
+		_ = wrapped.close(false)
 	})
 	return wrapped
 }
@@ -146,8 +146,12 @@ func (b *contextBody) Read(p []byte) (int, error) {
 }
 
 func (b *contextBody) Close() error {
+	return b.close(true)
+}
+
+func (b *contextBody) close(stopTimer bool) error {
 	b.once.Do(func() {
-		if b.stop != nil {
+		if stopTimer && b.stop != nil {
 			b.stop()
 		}
 		b.err = b.body.Close()
