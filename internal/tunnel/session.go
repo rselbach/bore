@@ -16,9 +16,15 @@ import (
 	"github.com/google/uuid"
 )
 
-// ErrTooManyConcurrent is returned by Forward when the tunnel has
-// reached its configured maximum number of in-flight requests.
-var ErrTooManyConcurrent = errors.New("too many concurrent requests")
+var (
+	// ErrTooManyConcurrent is returned by Forward when the tunnel has
+	// reached its configured maximum number of in-flight requests.
+	ErrTooManyConcurrent = errors.New("too many concurrent requests")
+
+	// ErrRequestBodyTooLarge is returned by Forward when the incoming
+	// request body exceeds the configured size limit.
+	ErrRequestBodyTooLarge = errors.New("request body too large")
+)
 
 // ProxyResponse is the response received from a tunnel client for a
 // proxied request.
@@ -131,6 +137,10 @@ func (s *Session) Subprotocol() error {
 // the proxied response. maxBody limits the request body size read from
 // the caller; set to 0 to use no limit.
 func (s *Session) Forward(ctx context.Context, r *http.Request, maxBody int64) (*ProxyResponse, error) {
+	if maxBody > 0 && r.ContentLength > maxBody {
+		return nil, ErrRequestBodyTooLarge
+	}
+
 	current := s.activeReqs.Add(1)
 	if int(current) > s.maxConcurrent {
 		s.activeReqs.Add(-1)
@@ -160,28 +170,14 @@ func (s *Session) Forward(ctx context.Context, r *http.Request, maxBody int64) (
 		return nil, fmt.Errorf("send request_start: %w", err)
 	}
 
-	// Stream request body.
-	var bodyReader io.Reader = r.Body
-	if maxBody > 0 {
-		bodyReader = io.LimitReader(r.Body, maxBody)
-	}
-
-	buf := make([]byte, 32*1024)
-	bodyDone := false
-	for !bodyDone {
-		n, err := bodyReader.Read(buf)
-		if n > 0 {
-			if werr := s.writeBodyChunk(ctx, requestID, buf[:n]); werr != nil {
-				return nil, fmt.Errorf("send body chunk: %w", werr)
-			}
+	if err := s.streamRequestBody(ctx, requestID, r.Body, maxBody); err != nil {
+		if errors.Is(err, ErrRequestBodyTooLarge) {
+			_ = s.writeJSON(context.WithoutCancel(ctx), AbortMessage{
+				Type:      TypeAbort,
+				RequestID: requestID,
+			})
 		}
-		if err != nil {
-			if errors.Is(err, io.EOF) {
-				bodyDone = true
-			} else {
-				return nil, fmt.Errorf("read request body: %w", err)
-			}
-		}
+		return nil, err
 	}
 
 	// Send request_end.
@@ -206,6 +202,43 @@ func (s *Session) Forward(ctx context.Context, r *http.Request, maxBody int64) (
 		return nil, ctx.Err()
 	case <-s.ctx.Done():
 		return nil, errors.New("tunnel disconnected")
+	}
+}
+
+func (s *Session) streamRequestBody(ctx context.Context, requestID string, body io.Reader, maxBody int64) error {
+	buf := make([]byte, 32*1024)
+	var forwarded int64
+
+	for {
+		n, err := body.Read(buf)
+		if n > 0 {
+			chunk := buf[:n]
+			if maxBody > 0 {
+				remaining := maxBody - forwarded
+				if remaining <= 0 {
+					return ErrRequestBodyTooLarge
+				}
+				if int64(len(chunk)) > remaining {
+					if remaining > 0 {
+						if werr := s.writeBodyChunk(ctx, requestID, chunk[:remaining]); werr != nil {
+							return fmt.Errorf("send body chunk: %w", werr)
+						}
+					}
+					return ErrRequestBodyTooLarge
+				}
+			}
+
+			if werr := s.writeBodyChunk(ctx, requestID, chunk); werr != nil {
+				return fmt.Errorf("send body chunk: %w", werr)
+			}
+			forwarded += int64(len(chunk))
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return nil
+			}
+			return fmt.Errorf("read request body: %w", err)
+		}
 	}
 }
 

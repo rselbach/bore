@@ -573,6 +573,148 @@ func TestPostBodyForwarding(t *testing.T) {
 	}
 }
 
+func TestMaxRequestBodyRejectsContentLength(t *testing.T) {
+	localCalled := make(chan struct{}, 1)
+	local := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		localCalled <- struct{}{}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer local.Close()
+
+	token := "bor_dev_maxbodycontentlength"
+	tokenHash := auth.HashToken(token)
+	cfg := config.Default()
+	cfg.Server.BaseDomain = "dev.example.com"
+	cfg.Limits.MaxRequestBody = "8b"
+	cfg.Limits.RequestTimeout = "5s"
+	cfg.Clients = []config.ClientConfig{
+		{
+			Name:       "test",
+			TokenHash:  tokenHash,
+			Subdomains: []string{"app"},
+		},
+	}
+
+	srv, err := New(&cfg, log.New(io.Discard, "", 0))
+	if err != nil {
+		t.Fatalf("create server: %v", err)
+	}
+	boreSrv := httptest.NewServer(srv.Handler())
+	defer boreSrv.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	clientDone := make(chan error, 1)
+	go func() {
+		cl, err := client.New(boreSrv.URL, "app", local.URL, token, log.New(io.Discard, "", 0))
+		if err != nil {
+			clientDone <- err
+			return
+		}
+		clientDone <- cl.Run(ctx)
+	}()
+
+	time.Sleep(100 * time.Millisecond)
+
+	req, err := http.NewRequest("POST", boreSrv.URL+"/upload", strings.NewReader("0123456789"))
+	if err != nil {
+		t.Fatalf("create request: %v", err)
+	}
+	req.Host = "app.dev.example.com"
+
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("do request: %v", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("status = %d, want 413", resp.StatusCode)
+	}
+
+	select {
+	case <-localCalled:
+		t.Fatal("local service received oversized known-length request")
+	default:
+	}
+
+	cancel()
+	select {
+	case <-clientDone:
+	case <-time.After(2 * time.Second):
+		t.Log("client goroutine did not exit cleanly")
+	}
+}
+
+func TestMaxRequestBodyRejectsStreamingBody(t *testing.T) {
+	local := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer local.Close()
+
+	token := "bor_dev_maxbodystreaming"
+	tokenHash := auth.HashToken(token)
+	cfg := config.Default()
+	cfg.Server.BaseDomain = "dev.example.com"
+	cfg.Limits.MaxRequestBody = "8b"
+	cfg.Limits.RequestTimeout = "5s"
+	cfg.Clients = []config.ClientConfig{
+		{
+			Name:       "test",
+			TokenHash:  tokenHash,
+			Subdomains: []string{"app"},
+		},
+	}
+
+	srv, err := New(&cfg, log.New(io.Discard, "", 0))
+	if err != nil {
+		t.Fatalf("create server: %v", err)
+	}
+	boreSrv := httptest.NewServer(srv.Handler())
+	defer boreSrv.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	clientDone := make(chan error, 1)
+	go func() {
+		cl, err := client.New(boreSrv.URL, "app", local.URL, token, log.New(io.Discard, "", 0))
+		if err != nil {
+			clientDone <- err
+			return
+		}
+		clientDone <- cl.Run(ctx)
+	}()
+
+	time.Sleep(100 * time.Millisecond)
+
+	req, err := http.NewRequest("POST", boreSrv.URL+"/upload", io.NopCloser(strings.NewReader("0123456789")))
+	if err != nil {
+		t.Fatalf("create request: %v", err)
+	}
+	req.Host = "app.dev.example.com"
+	req.ContentLength = -1
+
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("do request: %v", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("status = %d, want 413", resp.StatusCode)
+	}
+
+	cancel()
+	select {
+	case <-clientDone:
+	case <-time.After(2 * time.Second):
+		t.Log("client goroutine did not exit cleanly")
+	}
+}
+
 func TestCheckEndpoint(t *testing.T) {
 	cfg := config.Default()
 	cfg.Server.BaseDomain = "dev.example.com"

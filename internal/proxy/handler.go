@@ -74,6 +74,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "Too many concurrent requests", http.StatusServiceUnavailable)
 			return
 		}
+		if errors.Is(err, tunnel.ErrRequestBodyTooLarge) {
+			http.Error(w, "Request body too large", http.StatusRequestEntityTooLarge)
+			return
+		}
 		h.logger.Printf("proxy forward %s %s: %v", r.Method, r.URL, err)
 		http.Error(w, "Bad Gateway", http.StatusBadGateway)
 		return
