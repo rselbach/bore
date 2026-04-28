@@ -1519,6 +1519,7 @@ func TestMaxRequestBodyRejectsStreamingBody(t *testing.T) {
 func TestCheckEndpoint(t *testing.T) {
 	cfg := config.Default()
 	cfg.Server.BaseDomain = "dev.example.com"
+	cfg.Server.TLSCheckPath = "/_bore/tls_check"
 	cfg.Clients = []config.ClientConfig{
 		{
 			Name:       "test",
@@ -1541,11 +1542,11 @@ func TestCheckEndpoint(t *testing.T) {
 	}{
 		{name: "valid subdomain", domain: "app.dev.example.com", want: http.StatusOK},
 		{name: "valid subdomain with port", domain: "app.dev.example.com:443", want: http.StatusOK},
-		{name: "unconfigured subdomain", domain: "other.dev.example.com", want: http.StatusForbidden},
+		{name: "unconfigured subdomain", domain: "other.dev.example.com", want: http.StatusNotFound},
 		{name: "empty domain", domain: "", want: http.StatusBadRequest},
-		{name: "base domain", domain: "dev.example.com", want: http.StatusForbidden},
-		{name: "different domain", domain: "other.com", want: http.StatusForbidden},
-		{name: "nested subdomain", domain: "one.two.dev.example.com", want: http.StatusForbidden},
+		{name: "base domain", domain: "dev.example.com", want: http.StatusNotFound},
+		{name: "different domain", domain: "other.com", want: http.StatusNotFound},
+		{name: "nested subdomain", domain: "one.two.dev.example.com", want: http.StatusNotFound},
 	}
 
 	for _, tc := range tests {
@@ -1561,5 +1562,34 @@ func TestCheckEndpoint(t *testing.T) {
 				t.Fatalf("status = %d, want %d", resp.StatusCode, tc.want)
 			}
 		})
+	}
+}
+
+func TestCheckEndpointDisabledByDefault(t *testing.T) {
+	cfg := config.Default()
+	cfg.Server.BaseDomain = "dev.example.com"
+	cfg.Clients = []config.ClientConfig{
+		{
+			Name:       "test",
+			TokenHash:  "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+			Subdomains: []string{"app"},
+		},
+	}
+
+	srv, err := New(&cfg, log.New(io.Discard, "", 0))
+	if err != nil {
+		t.Fatalf("create server: %v", err)
+	}
+	boreSrv := httptest.NewServer(srv.Handler())
+	defer boreSrv.Close()
+
+	resp, err := http.Get(boreSrv.URL + "/_bore/tls_check?domain=app.dev.example.com")
+	if err != nil {
+		t.Fatalf("http.Get: %v", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("status = %d, want 404", resp.StatusCode)
 	}
 }

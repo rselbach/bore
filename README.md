@@ -79,6 +79,7 @@ Browser → https://app.dev.example.com
 | `server.listen` | `127.0.0.1:8080` | Bind address |
 | `server.base_domain` | *(required)* | Public domain suffix |
 | `server.control_path` | `/_bore/tunnel` | WebSocket tunnel endpoint |
+| `server.tls_check_path` | `""` | Optional reserved domain-check endpoint |
 | `server.trusted_proxies` | `[]` | Proxy IPs/CIDRs allowed to set `X-Forwarded-For` |
 | `limits.max_request_body` | `25mb` | Max body size forwarded |
 | `limits.request_timeout` | `60s` | Per-request deadline; `0` disables |
@@ -130,6 +131,10 @@ source IP or CIDR in `server.trusted_proxies`; otherwise Bore ignores
 
 Remote clients must connect to Bore over HTTPS unless `bore connect -insecure`
 is explicitly set. Plain HTTP remains allowed for localhost development.
+
+If you need a domain-check endpoint for TLS automation, set
+`server.tls_check_path` to a reserved path. Leave it empty to let tunneled
+applications handle all non-control paths themselves.
 
 ## CLI commands
 

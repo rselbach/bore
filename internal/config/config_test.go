@@ -310,6 +310,27 @@ func TestValidTrustedProxy(t *testing.T) {
 	}
 }
 
+func TestValidateRejectsInvalidTLSCheckPath(t *testing.T) {
+	cfg := Default()
+	cfg.Server.BaseDomain = "dev.example.com"
+	cfg.Server.TLSCheckPath = "tls_check"
+	cfg.Clients = []ClientConfig{
+		{
+			Name:       "test",
+			TokenEnv:   "BORE_TOKEN",
+			Subdomains: []string{"app"},
+		},
+	}
+
+	err := cfg.Validate()
+	if err == nil {
+		t.Fatal("Validate returned nil error")
+	}
+	if !strings.Contains(err.Error(), "server.tls_check_path") {
+		t.Fatalf("error = %v, want server.tls_check_path", err)
+	}
+}
+
 func TestVerifyTokenEnv(t *testing.T) {
 	token := "bor_dev_test_token_env"
 

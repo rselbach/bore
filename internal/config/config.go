@@ -32,6 +32,7 @@ type ServerConfig struct {
 	Listen         string   `toml:"listen"`
 	BaseDomain     string   `toml:"base_domain"`
 	ControlPath    string   `toml:"control_path"`
+	TLSCheckPath   string   `toml:"tls_check_path"`
 	TrustedProxies []string `toml:"trusted_proxies"`
 }
 
@@ -101,6 +102,9 @@ func (c *Config) Validate() error {
 	}
 	if !ValidControlPath(c.Server.ControlPath) {
 		errs = append(errs, fmt.Errorf("server.control_path must start with / and must not be /"))
+	}
+	if c.Server.TLSCheckPath != "" && !ValidControlPath(c.Server.TLSCheckPath) {
+		errs = append(errs, fmt.Errorf("server.tls_check_path must start with / and must not be /"))
 	}
 	for i, proxy := range c.Server.TrustedProxies {
 		if !ValidTrustedProxy(proxy) {
@@ -264,6 +268,7 @@ func (c *Config) applyDefaultsAndNormalize() {
 	c.Server.Listen = strings.TrimSpace(c.Server.Listen)
 	c.Server.BaseDomain = normalizeHostname(c.Server.BaseDomain)
 	c.Server.ControlPath = strings.TrimSpace(c.Server.ControlPath)
+	c.Server.TLSCheckPath = strings.TrimSpace(c.Server.TLSCheckPath)
 	for i := range c.Server.TrustedProxies {
 		c.Server.TrustedProxies[i] = strings.TrimSpace(c.Server.TrustedProxies[i])
 	}

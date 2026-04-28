@@ -123,7 +123,7 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		s.handleTunnel(w, r)
 		return
 	}
-	if r.URL.Path == "/_bore/tls_check" {
+	if s.cfg.Server.TLSCheckPath != "" && r.URL.Path == s.cfg.Server.TLSCheckPath {
 		s.handleCheck(w, r)
 		return
 	}
@@ -143,12 +143,12 @@ func (s *Server) handleCheck(w http.ResponseWriter, r *http.Request) {
 
 	subdomain, ok := config.ExtractSubdomain(domain, s.cfg.Server.BaseDomain)
 	if !ok {
-		http.Error(w, "invalid domain", http.StatusForbidden)
+		http.NotFound(w, r)
 		return
 	}
 
 	if !s.cfg.AllowsSubdomain(subdomain) {
-		http.Error(w, "subdomain not configured", http.StatusForbidden)
+		http.NotFound(w, r)
 		return
 	}
 
