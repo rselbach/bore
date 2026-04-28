@@ -97,7 +97,7 @@ func (c *Config) Validate() error {
 	if !ValidDomain(c.Server.BaseDomain) {
 		errs = append(errs, fmt.Errorf("server.base_domain must be a valid domain name"))
 	}
-	if !validControlPath(c.Server.ControlPath) {
+	if !ValidControlPath(c.Server.ControlPath) {
 		errs = append(errs, fmt.Errorf("server.control_path must start with / and must not be /"))
 	}
 	if _, err := ParseByteSize(c.Limits.MaxRequestBody); err != nil {
@@ -386,7 +386,7 @@ func validateListenAddress(addr string) error {
 	return nil
 }
 
-func validControlPath(path string) bool {
+func ValidControlPath(path string) bool {
 	return strings.HasPrefix(path, "/") && path != "/"
 }
 

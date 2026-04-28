@@ -9,11 +9,11 @@ import (
 	"log"
 	"net/http"
 	"net/url"
-	"strings"
 	"sync"
 	"time"
 
 	"github.com/coder/websocket"
+	"github.com/rselbach/bore/internal/config"
 	"github.com/rselbach/bore/internal/httpheaders"
 	"github.com/rselbach/bore/internal/tunnel"
 )
@@ -53,7 +53,7 @@ func NewWithControlPath(serverURL, controlPath, subdomain, localURL, token strin
 	if err := validateServerURL(serverURL); err != nil {
 		return nil, err
 	}
-	if !validControlPath(controlPath) {
+	if !config.ValidControlPath(controlPath) {
 		return nil, fmt.Errorf("control path must start with / and must not be /")
 	}
 
@@ -400,10 +400,6 @@ func parseLocalURL(raw string) (*url.URL, error) {
 	default:
 		return nil, fmt.Errorf("unsupported local scheme %q", u.Scheme)
 	}
-}
-
-func validControlPath(path string) bool {
-	return strings.HasPrefix(path, "/") && path != "/"
 }
 
 func (c *Client) localURLForRequest(requestURI string) (*url.URL, error) {
