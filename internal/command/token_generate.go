@@ -4,12 +4,12 @@ import (
 	"flag"
 	"strings"
 
-	hcli "github.com/hashicorp/cli"
 	"github.com/rselbach/bore/internal/auth"
+	"github.com/rselbach/bore/internal/cli"
 )
 
 type tokenGenerateCommand struct {
-	ui hcli.Ui
+	ui cli.Ui
 }
 
 func (c *tokenGenerateCommand) Run(args []string) int {

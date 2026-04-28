@@ -4,11 +4,11 @@ import (
 	"io"
 	"log"
 
-	hcli "github.com/hashicorp/cli"
+	"github.com/rselbach/bore/internal/cli"
 )
 
 type commandErrorWriter struct {
-	ui hcli.Ui
+	ui cli.Ui
 }
 
 func (w commandErrorWriter) Write(p []byte) (int, error) {

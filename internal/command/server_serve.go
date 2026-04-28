@@ -9,13 +9,13 @@ import (
 	"strings"
 	"syscall"
 
-	hcli "github.com/hashicorp/cli"
+	"github.com/rselbach/bore/internal/cli"
 	"github.com/rselbach/bore/internal/config"
 	"github.com/rselbach/bore/internal/server"
 )
 
 type serverServeCommand struct {
-	ui     hcli.Ui
+	ui     cli.Ui
 	stderr io.Writer
 }
 

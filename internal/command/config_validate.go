@@ -4,12 +4,12 @@ import (
 	"flag"
 	"strings"
 
-	hcli "github.com/hashicorp/cli"
+	"github.com/rselbach/bore/internal/cli"
 	"github.com/rselbach/bore/internal/config"
 )
 
 type configValidateCommand struct {
-	ui hcli.Ui
+	ui cli.Ui
 }
 
 func (c *configValidateCommand) Run(args []string) int {

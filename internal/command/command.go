@@ -4,28 +4,29 @@ import (
 	"fmt"
 	"io"
 
-	hcli "github.com/hashicorp/cli"
+	"github.com/rselbach/bore/internal/cli"
 )
 
 func Run(args []string, version string, stdout, stderr io.Writer) int {
-	ui := &hcli.BasicUi{
+	ui := &cli.BasicUi{
 		Writer:      stdout,
 		ErrorWriter: stderr,
 	}
 
-	c := hcli.NewCLI("bore", version)
+	c := cli.NewCLI("bore", version)
 	c.Args = args
-	c.Commands = map[string]hcli.CommandFactory{
-		"config validate": func() (hcli.Command, error) {
+	c.Writer = stdout
+	c.Commands = map[string]cli.CommandFactory{
+		"config validate": func() (cli.Command, error) {
 			return &configValidateCommand{ui: ui}, nil
 		},
-		"connect": func() (hcli.Command, error) {
+		"connect": func() (cli.Command, error) {
 			return &clientConnectCommand{ui: ui, stderr: stderr}, nil
 		},
-		"server serve": func() (hcli.Command, error) {
+		"server serve": func() (cli.Command, error) {
 			return &serverServeCommand{ui: ui, stderr: stderr}, nil
 		},
-		"token generate": func() (hcli.Command, error) {
+		"token generate": func() (cli.Command, error) {
 			return &tokenGenerateCommand{ui: ui}, nil
 		},
 	}
