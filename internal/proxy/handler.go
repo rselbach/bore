@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/rselbach/bore/internal/config"
+	"github.com/rselbach/bore/internal/httpheaders"
 	"github.com/rselbach/bore/internal/tunnel"
 )
 
@@ -90,7 +91,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	resp.Body = withContextBody(ctx, resp.Body)
 	defer resp.Body.Close()
 
-	copyHeaders(w.Header(), resp.Header)
+	httpheaders.CopyForwarded(w.Header(), resp.Header)
 	w.WriteHeader(resp.Status)
 	if _, err := io.Copy(w, resp.Body); err != nil {
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
@@ -137,25 +138,4 @@ func (b *contextBody) Close() error {
 		b.err = b.body.Close()
 	})
 	return b.err
-}
-
-func copyHeaders(dst, src http.Header) {
-	for k, vv := range src {
-		if isHopByHop(k) {
-			continue
-		}
-		for _, v := range vv {
-			dst.Add(k, v)
-		}
-	}
-}
-
-func isHopByHop(key string) bool {
-	switch key {
-	case "Connection", "Keep-Alive", "Proxy-Authenticate",
-		"Proxy-Authorization", "TE", "Trailer",
-		"Transfer-Encoding", "Upgrade":
-		return true
-	}
-	return false
 }

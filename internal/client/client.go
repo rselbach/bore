@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	"github.com/rselbach/bore/internal/httpheaders"
 	"github.com/rselbach/bore/internal/tunnel"
 )
 
@@ -299,16 +300,11 @@ func (c *Client) handleRequest(ctx context.Context, msg *tunnel.RequestStartMess
 	}
 	defer resp.Body.Close()
 
-	headers := make(map[string][]string)
-	for k, vv := range resp.Header {
-		headers[k] = vv
-	}
-
 	if err := c.writeJSON(ctx, tunnel.ResponseStartMessage{
 		Type:      tunnel.TypeResponseStart,
 		RequestID: msg.RequestID,
 		Status:    resp.StatusCode,
-		Headers:   headers,
+		Headers:   httpheaders.CloneForwarded(resp.Header),
 	}); err != nil {
 		c.logger.Printf("send response_start: %v", err)
 		return

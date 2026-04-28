@@ -14,6 +14,7 @@ import (
 
 	"github.com/coder/websocket"
 	"github.com/google/uuid"
+	"github.com/rselbach/bore/internal/httpheaders"
 )
 
 var (
@@ -180,7 +181,7 @@ func (s *Session) Forward(ctx context.Context, r *http.Request, maxBody int64) (
 		RequestID: requestID,
 		Method:    r.Method,
 		Path:      r.URL.RequestURI(),
-		Headers:   cloneHeaders(r.Header),
+		Headers:   httpheaders.CloneForwarded(r.Header),
 	}
 	if err := s.writeJSON(ctx, reqStart); err != nil {
 		s.removePending(requestID, err)
@@ -509,34 +510,9 @@ func (b *responseBody) Close() error {
 	return err
 }
 
-// cloneHeaders creates a shallow copy of headers, stripping hop-by-hop
-// and tunnel-internal headers.
-func cloneHeaders(src http.Header) map[string][]string {
-	dst := make(map[string][]string, len(src))
-	for k, vv := range src {
-		if isHopByHop(k) {
-			continue
-		}
-		vv2 := make([]string, len(vv))
-		copy(vv2, vv)
-		dst[k] = vv2
-	}
-	return dst
-}
-
 func toHTTPHeader(src map[string][]string) http.Header {
 	if src == nil {
 		return http.Header{}
 	}
 	return http.Header(src)
-}
-
-func isHopByHop(key string) bool {
-	switch key {
-	case "Connection", "Keep-Alive", "Proxy-Authenticate",
-		"Proxy-Authorization", "TE", "Trailer",
-		"Transfer-Encoding", "Upgrade":
-		return true
-	}
-	return false
 }
