@@ -264,26 +264,18 @@ func readHello(ctx context.Context, conn *websocket.Conn) (*tunnel.HelloMessage,
 }
 
 func sendWelcome(ctx context.Context, conn *websocket.Conn, subdomain string) error {
-	data, err := json.Marshal(tunnel.WelcomeMessage{
+	return tunnel.WriteJSON(ctx, conn, tunnel.WelcomeMessage{
 		Type:    tunnel.TypeWelcome,
 		Version: tunnel.ProtocolVersion,
 		Message: fmt.Sprintf("tunnel established for %s", subdomain),
 	})
-	if err != nil {
-		return err
-	}
-	return conn.Write(ctx, websocket.MessageText, data)
 }
 
 func sendError(ctx context.Context, conn *websocket.Conn, msg string) error {
-	data, err := json.Marshal(tunnel.ErrorMessage{
+	return tunnel.WriteJSON(ctx, conn, tunnel.ErrorMessage{
 		Type:    tunnel.TypeError,
 		Message: msg,
 	})
-	if err != nil {
-		return err
-	}
-	return conn.Write(ctx, websocket.MessageText, data)
 }
 
 func (s *Server) clientIP(r *http.Request) string {

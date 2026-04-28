@@ -544,14 +544,9 @@ func (s *Session) sendAbort(requestID string) {
 
 // writeJSON marshals v and sends it as a text frame.
 func (s *Session) writeJSON(ctx context.Context, v interface{}) error {
-	data, err := json.Marshal(v)
-	if err != nil {
-		return fmt.Errorf("marshal: %w", err)
-	}
-
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	return s.conn.Write(ctx, websocket.MessageText, data)
+	return WriteJSON(ctx, s.conn, v)
 }
 
 // writeBodyChunk sends a binary frame with the requestID prefix.

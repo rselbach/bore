@@ -122,9 +122,9 @@ func closeOnContext(ctx context.Context, body io.Closer) func() {
 
 type contextBody struct {
 	body io.ReadCloser
-	done chan struct{}
 	once sync.Once
 	err  error
+	stop func() bool
 }
 
 func withContextBody(ctx context.Context, body io.ReadCloser) io.ReadCloser {
@@ -134,15 +134,10 @@ func withContextBody(ctx context.Context, body io.ReadCloser) io.ReadCloser {
 
 	wrapped := &contextBody{
 		body: body,
-		done: make(chan struct{}),
 	}
-	go func() {
-		select {
-		case <-ctx.Done():
-			_ = wrapped.Close()
-		case <-wrapped.done:
-		}
-	}()
+	wrapped.stop = context.AfterFunc(ctx, func() {
+		_ = wrapped.Close()
+	})
 	return wrapped
 }
 
@@ -152,7 +147,9 @@ func (b *contextBody) Read(p []byte) (int, error) {
 
 func (b *contextBody) Close() error {
 	b.once.Do(func() {
-		close(b.done)
+		if b.stop != nil {
+			b.stop()
+		}
 		b.err = b.body.Close()
 	})
 	return b.err

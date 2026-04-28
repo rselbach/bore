@@ -509,13 +509,9 @@ func (c *Client) sendErrorResponse(ctx context.Context, requestID string, status
 }
 
 func (c *Client) writeJSON(ctx context.Context, v interface{}) error {
-	data, err := json.Marshal(v)
-	if err != nil {
-		return err
-	}
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
-	return c.conn.Write(ctx, websocket.MessageText, data)
+	return tunnel.WriteJSON(ctx, c.conn, v)
 }
 
 func (c *Client) writeFrame(ctx context.Context, frame []byte) error {
