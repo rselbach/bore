@@ -297,3 +297,48 @@ func TestSessionForwardRejectsResponseEndBeforeStart(t *testing.T) {
 		t.Fatal("timed out waiting for Forward to reject malformed response")
 	}
 }
+
+type blockingReader struct {
+	done <-chan struct{}
+}
+
+func (r blockingReader) Read([]byte) (int, error) {
+	<-r.done
+	return 0, io.EOF
+}
+
+func TestSessionForwardTimesOutSlowRequestBody(t *testing.T) {
+	sess, client, cancel := newSessionPair(t, 0, 32)
+	defer cancel()
+
+	waitSessionReady(t, client)
+
+	unblockBody := make(chan struct{})
+	defer close(unblockBody)
+
+	ctx, cancelForward := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancelForward()
+
+	errCh := make(chan error, 1)
+	go func() {
+		req, _ := http.NewRequestWithContext(ctx, "POST", "http://app.dev.example.com/", io.NopCloser(blockingReader{
+			done: unblockBody,
+		}))
+		_, err := sess.Forward(ctx, req, 0)
+		errCh <- err
+	}()
+
+	var reqStart tunnel.RequestStartMessage
+	if err := tunnel.ReadJSON(context.Background(), client, &reqStart); err != nil {
+		t.Fatalf("read request_start: %v", err)
+	}
+
+	select {
+	case err := <-errCh:
+		if err != context.DeadlineExceeded {
+			t.Fatalf("error = %v, want %v", err, context.DeadlineExceeded)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for Forward to reject slow body")
+	}
+}

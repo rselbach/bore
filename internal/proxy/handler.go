@@ -69,6 +69,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		ctx, cancel = context.WithTimeout(ctx, h.requestTimeout)
 		defer cancel()
 	}
+	stopClosingRequestBody := closeOnContext(ctx, r.Body)
+	defer stopClosingRequestBody()
 
 	resp, err := sess.Forward(ctx, r, h.maxBody)
 	if err != nil {
@@ -81,6 +83,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if errors.Is(err, context.DeadlineExceeded) {
+			_ = r.Body.Close()
+			r.Body = http.NoBody
+			r.Close = true
+			w.Header().Set("Connection", "close")
 			http.Error(w, "Gateway Timeout", http.StatusGatewayTimeout)
 			return
 		}
@@ -99,6 +105,18 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		h.logger.Printf("proxy response body copy: %v", err)
+	}
+}
+
+func closeOnContext(ctx context.Context, body io.Closer) func() {
+	if body == nil {
+		return func() {}
+	}
+	stop := context.AfterFunc(ctx, func() {
+		_ = body.Close()
+	})
+	return func() {
+		stop()
 	}
 }
 

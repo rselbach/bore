@@ -231,7 +231,10 @@ func (s *Session) streamRequestBody(ctx context.Context, requestID string, body 
 	var forwarded int64
 
 	for {
-		n, err := body.Read(buf)
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		n, err := readWithContext(ctx, body, buf)
 		if n > 0 {
 			chunk := buf[:n]
 			if maxBody > 0 {
@@ -258,8 +261,34 @@ func (s *Session) streamRequestBody(ctx context.Context, requestID string, body 
 			if errors.Is(err, io.EOF) {
 				return nil
 			}
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return ctxErr
+			}
 			return fmt.Errorf("read request body: %w", err)
 		}
+	}
+}
+
+type readResult struct {
+	n   int
+	err error
+}
+
+func readWithContext(ctx context.Context, body io.Reader, buf []byte) (int, error) {
+	resultCh := make(chan readResult, 1)
+	go func() {
+		n, err := body.Read(buf)
+		resultCh <- readResult{n: n, err: err}
+	}()
+
+	select {
+	case result := <-resultCh:
+		return result.n, result.err
+	case <-ctx.Done():
+		if closer, ok := body.(io.Closer); ok {
+			_ = closer.Close()
+		}
+		return 0, ctx.Err()
 	}
 }
 
