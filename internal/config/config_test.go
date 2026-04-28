@@ -165,3 +165,49 @@ func TestParseByteSize(t *testing.T) {
 		}
 	}
 }
+
+func TestVerifyTokenEnv(t *testing.T) {
+	token := "bor_dev_test_token_env"
+
+	cfg := Default()
+	cfg.Server.BaseDomain = "dev.example.com"
+	cfg.Clients = []ClientConfig{
+		{
+			Name:       "test",
+			TokenEnv:   "BORE_TEST_TOKEN",
+			Subdomains: []string{"app"},
+		},
+	}
+
+	t.Setenv("BORE_TEST_TOKEN", token)
+
+	subs, ok := cfg.VerifyToken(token)
+	if !ok {
+		t.Fatal("VerifyToken returned false for matching token_env")
+	}
+	if len(subs) != 1 || subs[0] != "app" {
+		t.Fatalf("subdomains = %v, want [app]", subs)
+	}
+
+	_, ok = cfg.VerifyToken("wrong-token")
+	if ok {
+		t.Fatal("VerifyToken returned true for wrong token")
+	}
+}
+
+func TestVerifyTokenEnvEmpty(t *testing.T) {
+	cfg := Default()
+	cfg.Server.BaseDomain = "dev.example.com"
+	cfg.Clients = []ClientConfig{
+		{
+			Name:       "test",
+			TokenEnv:   "BORE_NONEXISTENT_TOKEN",
+			Subdomains: []string{"app"},
+		},
+	}
+
+	_, ok := cfg.VerifyToken("any-token")
+	if ok {
+		t.Fatal("VerifyToken returned true when env var is unset")
+	}
+}
