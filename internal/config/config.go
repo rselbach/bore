@@ -124,6 +124,8 @@ func (c *Config) Validate() error {
 	}
 
 	seenClientNames := map[string]struct{}{}
+	seenTokenHashes := map[string]string{}
+	seenSubdomainOwners := map[string]string{}
 	for i := range c.Clients {
 		client := &c.Clients[i]
 		prefix := fmt.Sprintf("clients[%d]", i)
@@ -148,6 +150,13 @@ func (c *Config) Validate() error {
 		case hasEnv && !ValidEnvName(client.TokenEnv):
 			errs = append(errs, fmt.Errorf("%s.token_env must be a valid environment variable name", prefix))
 		}
+		if hasHash && ValidTokenHash(client.TokenHash) {
+			if owner, ok := seenTokenHashes[client.TokenHash]; ok {
+				errs = append(errs, fmt.Errorf("%s.token_hash duplicates %s.token_hash", prefix, owner))
+			} else {
+				seenTokenHashes[client.TokenHash] = prefix
+			}
+		}
 
 		if len(client.Subdomains) == 0 {
 			errs = append(errs, fmt.Errorf("%s.subdomains must include at least one subdomain or *", prefix))
@@ -166,6 +175,14 @@ func (c *Config) Validate() error {
 				errs = append(errs, fmt.Errorf("%s.subdomains contains duplicate entry %q", prefix, subdomain))
 			}
 			seenSubdomains[subdomain] = struct{}{}
+
+			if subdomain != "*" && ValidSubdomainLabel(subdomain) {
+				if owner, ok := seenSubdomainOwners[subdomain]; ok {
+					errs = append(errs, fmt.Errorf("%s.subdomains contains %q already assigned to %s", prefix, subdomain, owner))
+				} else {
+					seenSubdomainOwners[subdomain] = prefix
+				}
+			}
 		}
 	}
 

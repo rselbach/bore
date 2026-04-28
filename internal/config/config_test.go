@@ -90,6 +90,57 @@ func TestWildcardSubdomain(t *testing.T) {
 	}
 }
 
+func TestValidateRejectsDuplicateTokenHash(t *testing.T) {
+	hash := "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	cfg := Default()
+	cfg.Server.BaseDomain = "dev.example.com"
+	cfg.Clients = []ClientConfig{
+		{
+			Name:       "one",
+			TokenHash:  hash,
+			Subdomains: []string{"app"},
+		},
+		{
+			Name:       "two",
+			TokenHash:  hash,
+			Subdomains: []string{"api"},
+		},
+	}
+
+	err := cfg.Validate()
+	if err == nil {
+		t.Fatal("Validate returned nil error")
+	}
+	if !strings.Contains(err.Error(), "token_hash duplicates") {
+		t.Fatalf("error = %v, want duplicate token_hash", err)
+	}
+}
+
+func TestValidateRejectsDuplicateConcreteSubdomainAcrossClients(t *testing.T) {
+	cfg := Default()
+	cfg.Server.BaseDomain = "dev.example.com"
+	cfg.Clients = []ClientConfig{
+		{
+			Name:       "one",
+			TokenHash:  "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+			Subdomains: []string{"app"},
+		},
+		{
+			Name:       "two",
+			TokenHash:  "sha256:abcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcd",
+			Subdomains: []string{"app"},
+		},
+	}
+
+	err := cfg.Validate()
+	if err == nil {
+		t.Fatal("Validate returned nil error")
+	}
+	if !strings.Contains(err.Error(), `already assigned`) {
+		t.Fatalf("error = %v, want duplicate subdomain", err)
+	}
+}
+
 func TestExtractSubdomain(t *testing.T) {
 	tests := []struct {
 		name       string
