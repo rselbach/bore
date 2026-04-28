@@ -8,14 +8,17 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/coder/websocket"
 	"github.com/rselbach/bore/internal/config"
 	"github.com/rselbach/bore/internal/proxy"
 	"github.com/rselbach/bore/internal/tunnel"
+	"golang.org/x/time/rate"
 )
 
 const (
@@ -32,6 +35,7 @@ type Server struct {
 	proxy         *proxy.Handler
 	idleTimeout   time.Duration
 	maxConcurrent int
+	authLimiters  sync.Map // map[string]*rate.Limiter
 }
 
 // New creates a Server from cfg.
@@ -141,6 +145,13 @@ func (s *Server) handleTunnel(w http.ResponseWriter, r *http.Request) {
 	token, ok := extractBearerToken(r)
 	if !ok {
 		http.Error(w, "Authorization: Bearer <token> required", http.StatusUnauthorized)
+		return
+	}
+
+	// Rate limit auth attempts per client IP.
+	ip := clientIP(r)
+	if !s.allowAuth(ip) {
+		http.Error(w, "Too many auth attempts", http.StatusTooManyRequests)
 		return
 	}
 
@@ -254,6 +265,19 @@ func sendError(ctx context.Context, conn *websocket.Conn, msg string) error {
 		return err
 	}
 	return conn.Write(ctx, websocket.MessageText, data)
+}
+
+func clientIP(r *http.Request) string {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return r.RemoteAddr
+	}
+	return host
+}
+
+func (s *Server) allowAuth(ip string) bool {
+	limiter, _ := s.authLimiters.LoadOrStore(ip, rate.NewLimiter(5, 20))
+	return limiter.(*rate.Limiter).Allow()
 }
 
 func extractBearerToken(r *http.Request) (string, bool) {
