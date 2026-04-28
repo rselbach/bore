@@ -25,9 +25,8 @@ const (
 // HelloMessage is sent by the client immediately after the WebSocket
 // handshake to claim a subdomain.
 type HelloMessage struct {
-	Type          string `json:"type"` // "hello"
-	Subdomain     string `json:"subdomain"`
-	ClientVersion string `json:"client_version"`
+	Type      string `json:"type"` // "hello"
+	Subdomain string `json:"subdomain"`
 }
 
 // WelcomeMessage is sent by the server after a successful hello.
