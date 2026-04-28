@@ -10,6 +10,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/netip"
 	"strings"
 	"sync"
 	"time"
@@ -24,18 +25,27 @@ import (
 const (
 	// helloTimeout is how long the server waits for a hello message
 	// after a WebSocket upgrade.
-	helloTimeout = 10 * time.Second
+	helloTimeout   = 10 * time.Second
+	authLimiterTTL = 15 * time.Minute
 )
 
 // Server is the Bore HTTP and tunnel server.
 type Server struct {
-	cfg           *config.Config
-	logger        *log.Logger
-	registry      *tunnel.Registry
-	proxy         *proxy.Handler
-	idleTimeout   time.Duration
-	maxConcurrent int
-	authLimiters  sync.Map // map[string]*rate.Limiter
+	cfg            *config.Config
+	logger         *log.Logger
+	registry       *tunnel.Registry
+	proxy          *proxy.Handler
+	idleTimeout    time.Duration
+	maxConcurrent  int
+	authMu         sync.Mutex
+	authLimiters   map[string]*authLimiterEntry
+	trustedProxies []netip.Prefix
+	now            func() time.Time
+}
+
+type authLimiterEntry struct {
+	limiter  *rate.Limiter
+	lastSeen time.Time
 }
 
 // New creates a Server from cfg.
@@ -52,13 +62,21 @@ func New(cfg *config.Config, logger *log.Logger) (*Server, error) {
 		return nil, fmt.Errorf("parse tunnel_idle_timeout: %w", err)
 	}
 
+	trustedProxies, err := parseTrustedProxies(cfg.Server.TrustedProxies)
+	if err != nil {
+		return nil, err
+	}
+
 	return &Server{
-		cfg:           cfg,
-		logger:        logger,
-		registry:      registry,
-		proxy:         proxyHandler,
-		idleTimeout:   idleTimeout,
-		maxConcurrent: cfg.Limits.MaxConcurrentRequestsPerTunnel,
+		cfg:            cfg,
+		logger:         logger,
+		registry:       registry,
+		proxy:          proxyHandler,
+		idleTimeout:    idleTimeout,
+		maxConcurrent:  cfg.Limits.MaxConcurrentRequestsPerTunnel,
+		authLimiters:   make(map[string]*authLimiterEntry),
+		trustedProxies: trustedProxies,
+		now:            time.Now,
 	}, nil
 }
 
@@ -149,7 +167,7 @@ func (s *Server) handleTunnel(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Rate limit auth attempts per client IP.
-	ip := clientIP(r)
+	ip := s.clientIP(r)
 	if !s.allowAuth(ip) {
 		http.Error(w, "Too many auth attempts", http.StatusTooManyRequests)
 		return
@@ -268,17 +286,81 @@ func sendError(ctx context.Context, conn *websocket.Conn, msg string) error {
 	return conn.Write(ctx, websocket.MessageText, data)
 }
 
-func clientIP(r *http.Request) string {
+func (s *Server) clientIP(r *http.Request) string {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
-		return r.RemoteAddr
+		host = r.RemoteAddr
 	}
-	return host
+
+	remote, err := netip.ParseAddr(host)
+	if err != nil {
+		return host
+	}
+	if !s.isTrustedProxy(remote) {
+		return remote.String()
+	}
+
+	for _, value := range r.Header.Values("X-Forwarded-For") {
+		for _, part := range strings.Split(value, ",") {
+			addr, err := netip.ParseAddr(strings.TrimSpace(part))
+			if err == nil {
+				return addr.String()
+			}
+		}
+	}
+	return remote.String()
 }
 
 func (s *Server) allowAuth(ip string) bool {
-	limiter, _ := s.authLimiters.LoadOrStore(ip, rate.NewLimiter(5, 20))
-	return limiter.(*rate.Limiter).Allow()
+	now := s.now()
+
+	s.authMu.Lock()
+	defer s.authMu.Unlock()
+
+	for key, entry := range s.authLimiters {
+		if now.Sub(entry.lastSeen) > authLimiterTTL {
+			delete(s.authLimiters, key)
+		}
+	}
+
+	entry := s.authLimiters[ip]
+	if entry == nil {
+		entry = &authLimiterEntry{
+			limiter: rate.NewLimiter(5, 20),
+		}
+		s.authLimiters[ip] = entry
+	}
+	entry.lastSeen = now
+	return entry.limiter.Allow()
+}
+
+func (s *Server) isTrustedProxy(addr netip.Addr) bool {
+	for _, prefix := range s.trustedProxies {
+		if prefix.Contains(addr) {
+			return true
+		}
+	}
+	return false
+}
+
+func parseTrustedProxies(values []string) ([]netip.Prefix, error) {
+	prefixes := make([]netip.Prefix, 0, len(values))
+	for _, value := range values {
+		value = strings.TrimSpace(value)
+		if value == "" {
+			continue
+		}
+		if prefix, err := netip.ParsePrefix(value); err == nil {
+			prefixes = append(prefixes, prefix.Masked())
+			continue
+		}
+		addr, err := netip.ParseAddr(value)
+		if err != nil {
+			return nil, fmt.Errorf("parse trusted proxy %q: %w", value, err)
+		}
+		prefixes = append(prefixes, netip.PrefixFrom(addr, addr.BitLen()))
+	}
+	return prefixes, nil
 }
 
 func extractBearerToken(r *http.Request) (string, bool) {

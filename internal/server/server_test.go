@@ -549,6 +549,84 @@ func TestTunnelAuthRequired(t *testing.T) {
 	}
 }
 
+func TestClientIPUsesForwardedForOnlyFromTrustedProxy(t *testing.T) {
+	cfg := config.Default()
+	cfg.Server.BaseDomain = "dev.example.com"
+	cfg.Server.TrustedProxies = []string{"10.0.0.0/8", "127.0.0.1"}
+	cfg.Clients = []config.ClientConfig{
+		{
+			Name:       "test",
+			TokenEnv:   "BORE_TOKEN",
+			Subdomains: []string{"app"},
+		},
+	}
+
+	srv, err := New(&cfg, log.New(io.Discard, "", 0))
+	if err != nil {
+		t.Fatalf("create server: %v", err)
+	}
+
+	req := httptest.NewRequest("GET", "/_bore/tunnel", nil)
+	req.RemoteAddr = "10.1.2.3:1234"
+	req.Header.Set("X-Forwarded-For", "198.51.100.10, 10.1.2.3")
+	if got := srv.clientIP(req); got != "198.51.100.10" {
+		t.Fatalf("trusted proxy clientIP = %q, want 198.51.100.10", got)
+	}
+
+	req = httptest.NewRequest("GET", "/_bore/tunnel", nil)
+	req.RemoteAddr = "192.0.2.1:1234"
+	req.Header.Set("X-Forwarded-For", "198.51.100.10")
+	if got := srv.clientIP(req); got != "192.0.2.1" {
+		t.Fatalf("untrusted proxy clientIP = %q, want 192.0.2.1", got)
+	}
+
+	req = httptest.NewRequest("GET", "/_bore/tunnel", nil)
+	req.RemoteAddr = "10.1.2.3:1234"
+	req.Header.Set("X-Forwarded-For", "not-an-ip")
+	if got := srv.clientIP(req); got != "10.1.2.3" {
+		t.Fatalf("invalid forwarded clientIP = %q, want 10.1.2.3", got)
+	}
+}
+
+func TestAuthLimitersExpireOldEntries(t *testing.T) {
+	cfg := config.Default()
+	cfg.Server.BaseDomain = "dev.example.com"
+	cfg.Clients = []config.ClientConfig{
+		{
+			Name:       "test",
+			TokenEnv:   "BORE_TOKEN",
+			Subdomains: []string{"app"},
+		},
+	}
+
+	srv, err := New(&cfg, log.New(io.Discard, "", 0))
+	if err != nil {
+		t.Fatalf("create server: %v", err)
+	}
+
+	now := time.Unix(1000, 0)
+	srv.now = func() time.Time {
+		return now.Add(-authLimiterTTL - time.Second)
+	}
+	if !srv.allowAuth("old") {
+		t.Fatal("allowAuth(old) = false, want true")
+	}
+
+	srv.now = func() time.Time {
+		return now
+	}
+	if !srv.allowAuth("fresh") {
+		t.Fatal("allowAuth(fresh) = false, want true")
+	}
+
+	if _, ok := srv.authLimiters["old"]; ok {
+		t.Fatal("old auth limiter was not expired")
+	}
+	if _, ok := srv.authLimiters["fresh"]; !ok {
+		t.Fatal("fresh auth limiter was not retained")
+	}
+}
+
 func TestEndToEnd(t *testing.T) {
 	local := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/plain")

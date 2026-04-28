@@ -237,6 +237,28 @@ func TestValidateRejectsNegativeDurations(t *testing.T) {
 	}
 }
 
+func TestValidTrustedProxy(t *testing.T) {
+	tests := []struct {
+		value string
+		want  bool
+	}{
+		{value: "127.0.0.1", want: true},
+		{value: "10.0.0.0/8", want: true},
+		{value: "::1", want: true},
+		{value: "", want: false},
+		{value: "not-an-ip", want: false},
+		{value: "10.0.0.0/not-a-prefix", want: false},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.value, func(t *testing.T) {
+			if got := ValidTrustedProxy(tc.value); got != tc.want {
+				t.Fatalf("ValidTrustedProxy(%q) = %v, want %v", tc.value, got, tc.want)
+			}
+		})
+	}
+}
+
 func TestVerifyTokenEnv(t *testing.T) {
 	token := "bor_dev_test_token_env"
 

@@ -2,6 +2,7 @@
 listen = "127.0.0.1:8080"
 base_domain = "dev.example.com"
 control_path = "/_bore/tunnel"
+trusted_proxies = []
 
 [limits]
 max_request_body = "512mb"

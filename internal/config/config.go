@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"os"
 	"strconv"
 	"strings"
@@ -28,9 +29,10 @@ type Config struct {
 }
 
 type ServerConfig struct {
-	Listen      string `toml:"listen"`
-	BaseDomain  string `toml:"base_domain"`
-	ControlPath string `toml:"control_path"`
+	Listen         string   `toml:"listen"`
+	BaseDomain     string   `toml:"base_domain"`
+	ControlPath    string   `toml:"control_path"`
+	TrustedProxies []string `toml:"trusted_proxies"`
 }
 
 type LimitsConfig struct {
@@ -99,6 +101,11 @@ func (c *Config) Validate() error {
 	}
 	if !ValidControlPath(c.Server.ControlPath) {
 		errs = append(errs, fmt.Errorf("server.control_path must start with / and must not be /"))
+	}
+	for i, proxy := range c.Server.TrustedProxies {
+		if !ValidTrustedProxy(proxy) {
+			errs = append(errs, fmt.Errorf("server.trusted_proxies[%d] must be an IP address or CIDR prefix", i))
+		}
 	}
 	if _, err := ParseByteSize(c.Limits.MaxRequestBody); err != nil {
 		errs = append(errs, fmt.Errorf("limits.max_request_body: %w", err))
@@ -240,6 +247,9 @@ func (c *Config) applyDefaultsAndNormalize() {
 	c.Server.Listen = strings.TrimSpace(c.Server.Listen)
 	c.Server.BaseDomain = normalizeHostname(c.Server.BaseDomain)
 	c.Server.ControlPath = strings.TrimSpace(c.Server.ControlPath)
+	for i := range c.Server.TrustedProxies {
+		c.Server.TrustedProxies[i] = strings.TrimSpace(c.Server.TrustedProxies[i])
+	}
 	c.Limits.MaxRequestBody = strings.ToLower(strings.TrimSpace(c.Limits.MaxRequestBody))
 	c.Limits.RequestTimeout = strings.TrimSpace(c.Limits.RequestTimeout)
 	c.Limits.TunnelIdleTimeout = strings.TrimSpace(c.Limits.TunnelIdleTimeout)
@@ -401,6 +411,20 @@ func validateListenAddress(addr string) error {
 
 func ValidControlPath(path string) bool {
 	return strings.HasPrefix(path, "/") && path != "/"
+}
+
+func ValidTrustedProxy(value string) bool {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return false
+	}
+	if _, err := netip.ParseAddr(value); err == nil {
+		return true
+	}
+	if _, err := netip.ParsePrefix(value); err == nil {
+		return true
+	}
+	return false
 }
 
 func validDNSLabel(label string) bool {

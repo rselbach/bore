@@ -79,6 +79,7 @@ Browser → https://app.dev.example.com
 | `server.listen` | `127.0.0.1:8080` | Bind address |
 | `server.base_domain` | *(required)* | Public domain suffix |
 | `server.control_path` | `/_bore/tunnel` | WebSocket tunnel endpoint |
+| `server.trusted_proxies` | `[]` | Proxy IPs/CIDRs allowed to set `X-Forwarded-For` |
 | `limits.max_request_body` | `25mb` | Max body size forwarded |
 | `limits.request_timeout` | `60s` | Per-request deadline; `0` disables |
 | `limits.tunnel_idle_timeout` | `30s` | Disconnect silent tunnels; `0` disables |
@@ -121,6 +122,10 @@ Point a wildcard DNS record at your server:
 
 Put Bore behind nginx, Caddy, or traefik for TLS termination. Bore itself
 listens on plain HTTP.
+
+If the reverse proxy is also responsible for client IP forwarding, list its
+source IP or CIDR in `server.trusted_proxies`; otherwise Bore ignores
+`X-Forwarded-For` for auth rate limiting.
 
 ## CLI commands
 
