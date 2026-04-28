@@ -47,7 +47,7 @@ func New(cfg *config.Config, logger *log.Logger) (*Server, error) {
 		return nil, fmt.Errorf("create proxy handler: %w", err)
 	}
 
-	idleTimeout, err := time.ParseDuration(cfg.Limits.TunnelIdleTimeout)
+	idleTimeout, err := config.ParseNonNegativeDuration(cfg.Limits.TunnelIdleTimeout)
 	if err != nil {
 		return nil, fmt.Errorf("parse tunnel_idle_timeout: %w", err)
 	}

@@ -80,8 +80,8 @@ Browser → https://app.dev.example.com
 | `server.base_domain` | *(required)* | Public domain suffix |
 | `server.control_path` | `/_bore/tunnel` | WebSocket tunnel endpoint |
 | `limits.max_request_body` | `25mb` | Max body size forwarded |
-| `limits.request_timeout` | `60s` | Per-request deadline |
-| `limits.tunnel_idle_timeout` | `30s` | Disconnect silent tunnels |
+| `limits.request_timeout` | `60s` | Per-request deadline; `0` disables |
+| `limits.tunnel_idle_timeout` | `30s` | Disconnect silent tunnels; `0` disables |
 | `limits.max_concurrent_requests_per_tunnel` | `32` | Cap in-flight requests |
 
 ### Client authorization

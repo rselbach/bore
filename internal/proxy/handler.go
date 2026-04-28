@@ -35,7 +35,7 @@ func NewHandler(cfg *config.Config, registry *tunnel.Registry, logger *log.Logge
 		return nil, fmt.Errorf("parse max_request_body: %w", err)
 	}
 
-	reqTimeout, err := time.ParseDuration(cfg.Limits.RequestTimeout)
+	reqTimeout, err := config.ParseNonNegativeDuration(cfg.Limits.RequestTimeout)
 	if err != nil {
 		return nil, fmt.Errorf("parse request_timeout: %w", err)
 	}

@@ -103,10 +103,10 @@ func (c *Config) Validate() error {
 	if _, err := ParseByteSize(c.Limits.MaxRequestBody); err != nil {
 		errs = append(errs, fmt.Errorf("limits.max_request_body: %w", err))
 	}
-	if _, err := time.ParseDuration(c.Limits.RequestTimeout); err != nil {
+	if _, err := ParseNonNegativeDuration(c.Limits.RequestTimeout); err != nil {
 		errs = append(errs, fmt.Errorf("limits.request_timeout: %w", err))
 	}
-	if _, err := time.ParseDuration(c.Limits.TunnelIdleTimeout); err != nil {
+	if _, err := ParseNonNegativeDuration(c.Limits.TunnelIdleTimeout); err != nil {
 		errs = append(errs, fmt.Errorf("limits.tunnel_idle_timeout: %w", err))
 	}
 	if c.Limits.MaxConcurrentRequestsPerTunnel <= 0 {
@@ -368,6 +368,17 @@ func ParseByteSize(raw string) (int64, error) {
 	}
 
 	return value * multiplier, nil
+}
+
+func ParseNonNegativeDuration(raw string) (time.Duration, error) {
+	d, err := time.ParseDuration(raw)
+	if err != nil {
+		return 0, err
+	}
+	if d < 0 {
+		return 0, fmt.Errorf("must be greater than or equal to 0")
+	}
+	return d, nil
 }
 
 func validateListenAddress(addr string) error {

@@ -468,7 +468,11 @@ func (s *Session) idleCheckLoop() {
 func (s *Session) pingInterval() time.Duration {
 	const defaultPing = 30 * time.Second
 	if s.idleTimeout > 0 && s.idleTimeout/2 < defaultPing {
-		return s.idleTimeout / 2
+		interval := s.idleTimeout / 2
+		if interval <= 0 {
+			return time.Nanosecond
+		}
+		return interval
 	}
 	return defaultPing
 }

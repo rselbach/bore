@@ -166,6 +166,77 @@ func TestParseByteSize(t *testing.T) {
 	}
 }
 
+func TestParseNonNegativeDuration(t *testing.T) {
+	tests := []struct {
+		name    string
+		raw     string
+		wantErr bool
+	}{
+		{name: "positive", raw: "5s"},
+		{name: "zero", raw: "0"},
+		{name: "negative", raw: "-1s", wantErr: true},
+		{name: "invalid", raw: "not-a-duration", wantErr: true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := ParseNonNegativeDuration(tc.raw)
+			if tc.wantErr && err == nil {
+				t.Fatal("ParseNonNegativeDuration returned nil error")
+			}
+			if !tc.wantErr && err != nil {
+				t.Fatalf("ParseNonNegativeDuration returned error: %v", err)
+			}
+		})
+	}
+}
+
+func TestValidateRejectsNegativeDurations(t *testing.T) {
+	tests := []struct {
+		name   string
+		mutate func(*Config)
+		want   string
+	}{
+		{
+			name: "request timeout",
+			mutate: func(cfg *Config) {
+				cfg.Limits.RequestTimeout = "-1s"
+			},
+			want: "limits.request_timeout",
+		},
+		{
+			name: "tunnel idle timeout",
+			mutate: func(cfg *Config) {
+				cfg.Limits.TunnelIdleTimeout = "-1s"
+			},
+			want: "limits.tunnel_idle_timeout",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := Default()
+			cfg.Server.BaseDomain = "dev.example.com"
+			cfg.Clients = []ClientConfig{
+				{
+					Name:       "test",
+					TokenEnv:   "BORE_TOKEN",
+					Subdomains: []string{"app"},
+				},
+			}
+			tc.mutate(&cfg)
+
+			err := cfg.Validate()
+			if err == nil {
+				t.Fatal("Validate returned nil error")
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("error = %v, want field %q", err, tc.want)
+			}
+		})
+	}
+}
+
 func TestVerifyTokenEnv(t *testing.T) {
 	token := "bor_dev_test_token_env"
 
