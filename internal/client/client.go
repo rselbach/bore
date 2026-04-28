@@ -130,6 +130,9 @@ func (c *Client) runOnce(ctx context.Context) error {
 	if err := tunnel.ReadJSON(ctx, c.conn, &welcome); err != nil {
 		return fmt.Errorf("read welcome: %w", err)
 	}
+	if welcome.Version != tunnel.ProtocolVersion {
+		return fmt.Errorf("protocol version mismatch: server=%d, client=%d", welcome.Version, tunnel.ProtocolVersion)
+	}
 	c.logger.Printf("connected: %s", welcome.Message)
 
 	for {

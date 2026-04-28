@@ -62,6 +62,7 @@ type HelloMessage struct {
 // WelcomeMessage is sent by the server after a successful hello.
 type WelcomeMessage struct {
 	Type    string `json:"type"` // "welcome"
+	Version int    `json:"version"`
 	Message string `json:"message"`
 }
 
@@ -118,6 +119,10 @@ type PongMessage struct {
 	Type string `json:"type"` // "pong"
 }
 
-// RequestIDLength is the byte length of a UUID string used as the prefix
-// on binary body frames.
-const RequestIDLength = 36
+const (
+	// ProtocolVersion is the current tunnel protocol version.
+	ProtocolVersion = 1
+	// RequestIDLength is the byte length of a UUID string used as the prefix
+	// on binary body frames.
+	RequestIDLength = 36
+)
