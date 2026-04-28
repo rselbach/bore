@@ -126,3 +126,63 @@ const (
 	// on binary body frames.
 	RequestIDLength = 36
 )
+
+func ValidateResponseStart(msg *ResponseStartMessage) error {
+	if msg.Type != TypeResponseStart {
+		return fmt.Errorf("expected response_start message, got %q", msg.Type)
+	}
+	if !ValidRequestID(msg.RequestID) {
+		return fmt.Errorf("invalid request_id %q", msg.RequestID)
+	}
+	if !ValidResponseStatus(msg.Status) {
+		return fmt.Errorf("invalid response status %d", msg.Status)
+	}
+	return nil
+}
+
+func ValidateResponseEnd(msg *ResponseEndMessage) error {
+	if msg.Type != TypeResponseEnd {
+		return fmt.Errorf("expected response_end message, got %q", msg.Type)
+	}
+	if !ValidRequestID(msg.RequestID) {
+		return fmt.Errorf("invalid request_id %q", msg.RequestID)
+	}
+	return nil
+}
+
+func ValidateAbort(msg *AbortMessage) error {
+	if msg.Type != TypeAbort {
+		return fmt.Errorf("expected abort message, got %q", msg.Type)
+	}
+	if !ValidRequestID(msg.RequestID) {
+		return fmt.Errorf("invalid request_id %q", msg.RequestID)
+	}
+	return nil
+}
+
+func ValidResponseStatus(status int) bool {
+	return status >= 100 && status <= 599
+}
+
+func ValidRequestID(id string) bool {
+	if len(id) != RequestIDLength {
+		return false
+	}
+	for i, r := range id {
+		switch i {
+		case 8, 13, 18, 23:
+			if r != '-' {
+				return false
+			}
+		default:
+			switch {
+			case r >= '0' && r <= '9':
+			case r >= 'a' && r <= 'f':
+			case r >= 'A' && r <= 'F':
+			default:
+				return false
+			}
+		}
+	}
+	return true
+}

@@ -185,6 +185,106 @@ func TestTunnelForwarding(t *testing.T) {
 	}
 }
 
+func TestInvalidTunnelResponseStatusReturnsBadGateway(t *testing.T) {
+	token := "bor_dev_invalidstatustoken"
+	tokenHash := auth.HashToken(token)
+
+	cfg := config.Default()
+	cfg.Server.BaseDomain = "dev.example.com"
+	cfg.Limits.RequestTimeout = "5s"
+	cfg.Clients = []config.ClientConfig{
+		{
+			Name:       "test",
+			TokenHash:  tokenHash,
+			Subdomains: []string{"app"},
+		},
+	}
+
+	srv, err := New(&cfg, log.New(io.Discard, "", 0))
+	if err != nil {
+		t.Fatalf("create server: %v", err)
+	}
+
+	httpSrv := httptest.NewServer(srv.Handler())
+	defer httpSrv.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	wsURL := "ws://" + httpSrv.Listener.Addr().String() + "/_bore/tunnel"
+	conn, _, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{
+		HTTPHeader: http.Header{
+			"Authorization": []string{"Bearer " + token},
+		},
+	})
+	if err != nil {
+		t.Fatalf("dial tunnel: %v", err)
+	}
+	defer conn.Close(websocket.StatusNormalClosure, "")
+
+	if err := tunnel.WriteJSON(ctx, conn, tunnel.HelloMessage{
+		Type:      tunnel.TypeHello,
+		Subdomain: "app",
+	}); err != nil {
+		t.Fatalf("send hello: %v", err)
+	}
+
+	var welcome tunnel.WelcomeMessage
+	if err := tunnel.ReadJSON(ctx, conn, &welcome); err != nil {
+		t.Fatalf("read welcome: %v", err)
+	}
+
+	respCh := make(chan *http.Response, 1)
+	errCh := make(chan error, 1)
+	go func() {
+		req, err := http.NewRequest("GET", httpSrv.URL+"/invalid-status", nil)
+		if err != nil {
+			errCh <- err
+			return
+		}
+		req.Host = "app.dev.example.com"
+
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			errCh <- err
+			return
+		}
+		respCh <- resp
+	}()
+
+	var reqStart tunnel.RequestStartMessage
+	if err := tunnel.ReadJSON(ctx, conn, &reqStart); err != nil {
+		t.Fatalf("read request_start: %v", err)
+	}
+	var reqEnd tunnel.RequestEndMessage
+	if err := tunnel.ReadJSON(ctx, conn, &reqEnd); err != nil {
+		t.Fatalf("read request_end: %v", err)
+	}
+	if reqEnd.RequestID != reqStart.RequestID {
+		t.Fatalf("request_id mismatch: %q vs %q", reqEnd.RequestID, reqStart.RequestID)
+	}
+
+	if err := tunnel.WriteJSON(ctx, conn, tunnel.ResponseStartMessage{
+		Type:      tunnel.TypeResponseStart,
+		RequestID: reqStart.RequestID,
+		Status:    0,
+	}); err != nil {
+		t.Fatalf("send response_start: %v", err)
+	}
+
+	select {
+	case resp := <-respCh:
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusBadGateway {
+			t.Fatalf("status = %d, want 502", resp.StatusCode)
+		}
+	case err := <-errCh:
+		t.Fatalf("proxy request: %v", err)
+	case <-ctx.Done():
+		t.Fatal("timeout waiting for proxy response")
+	}
+}
+
 func TestCancelledProxyRequestCleansPending(t *testing.T) {
 	token := "bor_dev_cancelcleanup"
 	tokenHash := auth.HashToken(token)

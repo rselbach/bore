@@ -6,6 +6,7 @@ import (
 	"log"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -209,5 +210,90 @@ func TestSessionForwardRejectsTooManyConcurrent(t *testing.T) {
 
 	if err := <-errCh; err != nil {
 		t.Fatalf("first request failed: %v", err)
+	}
+}
+
+func TestSessionForwardRejectsInvalidResponseStatus(t *testing.T) {
+	sess, client, cancel := newSessionPair(t, 0, 32)
+	defer cancel()
+
+	waitSessionReady(t, client)
+
+	errCh := make(chan error, 1)
+	go func() {
+		req, _ := http.NewRequest("GET", "http://app.dev.example.com/", http.NoBody)
+		_, err := sess.Forward(context.Background(), req, 0)
+		errCh <- err
+	}()
+
+	var reqStart tunnel.RequestStartMessage
+	if err := tunnel.ReadJSON(context.Background(), client, &reqStart); err != nil {
+		t.Fatalf("read request_start: %v", err)
+	}
+	var reqEnd tunnel.RequestEndMessage
+	if err := tunnel.ReadJSON(context.Background(), client, &reqEnd); err != nil {
+		t.Fatalf("read request_end: %v", err)
+	}
+	if reqEnd.RequestID != reqStart.RequestID {
+		t.Fatalf("request_id mismatch: %q vs %q", reqEnd.RequestID, reqStart.RequestID)
+	}
+
+	if err := tunnel.WriteJSON(context.Background(), client, tunnel.ResponseStartMessage{
+		Type:      tunnel.TypeResponseStart,
+		RequestID: reqStart.RequestID,
+		Status:    0,
+	}); err != nil {
+		t.Fatalf("send response_start: %v", err)
+	}
+
+	select {
+	case err := <-errCh:
+		if err == nil || !strings.Contains(err.Error(), "invalid response status") {
+			t.Fatalf("error = %v, want invalid response status", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for Forward to reject invalid status")
+	}
+}
+
+func TestSessionForwardRejectsResponseEndBeforeStart(t *testing.T) {
+	sess, client, cancel := newSessionPair(t, 0, 32)
+	defer cancel()
+
+	waitSessionReady(t, client)
+
+	errCh := make(chan error, 1)
+	go func() {
+		req, _ := http.NewRequest("GET", "http://app.dev.example.com/", http.NoBody)
+		_, err := sess.Forward(context.Background(), req, 0)
+		errCh <- err
+	}()
+
+	var reqStart tunnel.RequestStartMessage
+	if err := tunnel.ReadJSON(context.Background(), client, &reqStart); err != nil {
+		t.Fatalf("read request_start: %v", err)
+	}
+	var reqEnd tunnel.RequestEndMessage
+	if err := tunnel.ReadJSON(context.Background(), client, &reqEnd); err != nil {
+		t.Fatalf("read request_end: %v", err)
+	}
+	if reqEnd.RequestID != reqStart.RequestID {
+		t.Fatalf("request_id mismatch: %q vs %q", reqEnd.RequestID, reqStart.RequestID)
+	}
+
+	if err := tunnel.WriteJSON(context.Background(), client, tunnel.ResponseEndMessage{
+		Type:      tunnel.TypeResponseEnd,
+		RequestID: reqStart.RequestID,
+	}); err != nil {
+		t.Fatalf("send response_end: %v", err)
+	}
+
+	select {
+	case err := <-errCh:
+		if err == nil || !strings.Contains(err.Error(), "response_end before response_start") {
+			t.Fatalf("error = %v, want response_end before response_start", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for Forward to reject malformed response")
 	}
 }

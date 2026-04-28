@@ -58,10 +58,12 @@ type Session struct {
 
 type pendingRequest struct {
 	responseCh chan *ProxyResponse
+	errorCh    chan error
 	release    func()
 	bodyW      *io.PipeWriter
 	mu         sync.Mutex
 	done       bool
+	started    bool
 }
 
 // NewSession creates a tunnel session over conn.
@@ -168,6 +170,7 @@ func (s *Session) Forward(ctx context.Context, r *http.Request, maxBody int64) (
 
 	pr := &pendingRequest{
 		responseCh: make(chan *ProxyResponse, 1),
+		errorCh:    make(chan error, 1),
 		release:    releaseActive,
 	}
 
@@ -210,6 +213,8 @@ func (s *Session) Forward(ctx context.Context, r *http.Request, maxBody int64) (
 	case resp := <-pr.responseCh:
 		releaseOnReturn = false
 		return resp, nil
+	case err := <-pr.errorCh:
+		return nil, err
 	case <-ctx.Done():
 		// Caller cancelled; tell the client to abort.
 		s.removePending(requestID, ctx.Err())
@@ -272,6 +277,14 @@ func (s *Session) handleText(data []byte) error {
 		if err := json.Unmarshal(data, &msg); err != nil {
 			return fmt.Errorf("unmarshal response_start: %w", err)
 		}
+		if err := ValidateResponseStart(&msg); err != nil {
+			if ValidRequestID(msg.RequestID) {
+				if s.removePending(msg.RequestID, err) {
+					s.sendAbort(msg.RequestID)
+				}
+			}
+			return err
+		}
 		s.handleResponseStart(&msg)
 
 	case TypeResponseEnd:
@@ -279,12 +292,18 @@ func (s *Session) handleText(data []byte) error {
 		if err := json.Unmarshal(data, &msg); err != nil {
 			return fmt.Errorf("unmarshal response_end: %w", err)
 		}
+		if err := ValidateResponseEnd(&msg); err != nil {
+			return err
+		}
 		s.handleResponseEnd(&msg)
 
 	case TypeAbort:
 		var msg AbortMessage
 		if err := json.Unmarshal(data, &msg); err != nil {
 			return fmt.Errorf("unmarshal abort: %w", err)
+		}
+		if err := ValidateAbort(&msg); err != nil {
+			return err
 		}
 		s.handleAbort(&msg)
 
@@ -309,10 +328,21 @@ func (s *Session) handleResponseStart(msg *ResponseStartMessage) {
 		return
 	}
 
-	bodyR, bodyW := io.Pipe()
-
 	pr.mu.Lock()
+	if pr.done {
+		pr.mu.Unlock()
+		return
+	}
+	if pr.started {
+		pr.mu.Unlock()
+		if s.removePending(msg.RequestID, errors.New("duplicate response_start")) {
+			s.sendAbort(msg.RequestID)
+		}
+		return
+	}
+	bodyR, bodyW := io.Pipe()
 	pr.bodyW = bodyW
+	pr.started = true
 	pr.mu.Unlock()
 
 	resp := &ProxyResponse{
@@ -336,6 +366,23 @@ func (s *Session) handleResponseStart(msg *ResponseStartMessage) {
 }
 
 func (s *Session) handleResponseEnd(msg *ResponseEndMessage) {
+	s.mu.Lock()
+	pr, ok := s.pending[msg.RequestID]
+	s.mu.Unlock()
+	if !ok {
+		return
+	}
+
+	pr.mu.Lock()
+	started := pr.started
+	pr.mu.Unlock()
+	if !started {
+		if s.removePending(msg.RequestID, errors.New("response_end before response_start")) {
+			s.sendAbort(msg.RequestID)
+		}
+		return
+	}
+
 	s.removePending(msg.RequestID, nil)
 }
 
@@ -384,6 +431,16 @@ func (s *Session) removePending(requestID string, err error) bool {
 
 	pr.mu.Lock()
 	defer pr.mu.Unlock()
+	if !pr.started {
+		pr.done = true
+		if err != nil {
+			select {
+			case pr.errorCh <- err:
+			default:
+			}
+		}
+		return true
+	}
 	if pr.bodyW == nil || pr.done {
 		return true
 	}
