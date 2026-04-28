@@ -9,6 +9,7 @@ import (
 	"log"
 	"net/http"
 	"net/url"
+	"strings"
 	"sync"
 	"time"
 
@@ -49,9 +50,16 @@ func New(serverURL, subdomain, localURL, token string, logger *log.Logger) (*Cli
 
 // NewWithControlPath creates a tunnel client using a custom server control path.
 func NewWithControlPath(serverURL, controlPath, subdomain, localURL, token string, logger *log.Logger) (*Client, error) {
-	local, err := url.Parse(localURL)
+	if err := validateServerURL(serverURL); err != nil {
+		return nil, err
+	}
+	if !validControlPath(controlPath) {
+		return nil, fmt.Errorf("control path must start with / and must not be /")
+	}
+
+	local, err := parseLocalURL(localURL)
 	if err != nil {
-		return nil, fmt.Errorf("parse local URL: %w", err)
+		return nil, err
 	}
 	return &Client{
 		serverURL:   serverURL,
@@ -347,11 +355,51 @@ func (c *Client) handleRequest(ctx context.Context, msg *tunnel.RequestStartMess
 }
 
 func newLocalHTTPClient() *http.Client {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.Proxy = nil
+
 	return &http.Client{
+		Transport: transport,
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
 	}
+}
+
+func validateServerURL(raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return fmt.Errorf("parse server URL: %w", err)
+	}
+	if u.Host == "" {
+		return fmt.Errorf("server URL must include a host")
+	}
+	switch u.Scheme {
+	case "http", "https":
+		return nil
+	default:
+		return fmt.Errorf("unsupported server scheme %q", u.Scheme)
+	}
+}
+
+func parseLocalURL(raw string) (*url.URL, error) {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return nil, fmt.Errorf("parse local URL: %w", err)
+	}
+	if u.Host == "" {
+		return nil, fmt.Errorf("local URL must include a host")
+	}
+	switch u.Scheme {
+	case "http", "https":
+		return u, nil
+	default:
+		return nil, fmt.Errorf("unsupported local scheme %q", u.Scheme)
+	}
+}
+
+func validControlPath(path string) bool {
+	return strings.HasPrefix(path, "/") && path != "/"
 }
 
 func (c *Client) localURLForRequest(requestURI string) (*url.URL, error) {
