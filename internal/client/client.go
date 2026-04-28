@@ -354,7 +354,12 @@ func (c *Client) handleRequest(ctx context.Context, msg *tunnel.RequestStartMess
 }
 
 func newLocalHTTPClient() *http.Client {
-	transport := http.DefaultTransport.(*http.Transport).Clone()
+	var transport *http.Transport
+	if t, ok := http.DefaultTransport.(*http.Transport); ok {
+		transport = t.Clone()
+	} else {
+		transport = &http.Transport{}
+	}
 	transport.Proxy = nil
 
 	return &http.Client{
