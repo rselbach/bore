@@ -8,7 +8,9 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/netip"
 	"net/url"
+	"strings"
 	"sync"
 	"time"
 
@@ -52,7 +54,13 @@ func New(serverURL, subdomain, localURL, token string, logger *log.Logger) (*Cli
 
 // NewWithControlPath creates a tunnel client using a custom server control path.
 func NewWithControlPath(serverURL, controlPath, subdomain, localURL, token string, logger *log.Logger) (*Client, error) {
-	if err := validateServerURL(serverURL); err != nil {
+	return NewWithControlPathAllowInsecure(serverURL, controlPath, subdomain, localURL, token, false, logger)
+}
+
+// NewWithControlPathAllowInsecure creates a tunnel client using a custom server
+// control path and optionally allows bearer tokens over non-localhost HTTP.
+func NewWithControlPathAllowInsecure(serverURL, controlPath, subdomain, localURL, token string, allowInsecure bool, logger *log.Logger) (*Client, error) {
+	if err := validateServerURL(serverURL, allowInsecure); err != nil {
 		return nil, err
 	}
 	if !config.ValidControlPath(controlPath) {
@@ -425,7 +433,7 @@ func newLocalHTTPClient() *http.Client {
 	}
 }
 
-func validateServerURL(raw string) error {
+func validateServerURL(raw string, allowInsecure bool) error {
 	u, err := url.Parse(raw)
 	if err != nil {
 		return fmt.Errorf("parse server URL: %w", err)
@@ -434,11 +442,25 @@ func validateServerURL(raw string) error {
 		return fmt.Errorf("server URL must include a host")
 	}
 	switch u.Scheme {
-	case "http", "https":
+	case "https":
 		return nil
+	case "http":
+		if allowInsecure || isLoopbackHost(u.Hostname()) {
+			return nil
+		}
+		return fmt.Errorf("plain HTTP server URLs require localhost or -insecure")
 	default:
 		return fmt.Errorf("unsupported server scheme %q", u.Scheme)
 	}
+}
+
+func isLoopbackHost(host string) bool {
+	host = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	if host == "localhost" {
+		return true
+	}
+	addr, err := netip.ParseAddr(host)
+	return err == nil && addr.IsLoopback()
 }
 
 func parseLocalURL(raw string) (*url.URL, error) {

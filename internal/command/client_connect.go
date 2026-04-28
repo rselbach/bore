@@ -21,6 +21,7 @@ type clientConnectCommand struct {
 
 func (c *clientConnectCommand) Run(args []string) int {
 	var serverURL, controlPath, subdomain, localURL, token string
+	var allowInsecure bool
 	fs := flag.NewFlagSet("connect", flag.ContinueOnError)
 	fs.SetOutput(commandErrorWriter{ui: c.ui})
 	fs.StringVar(&serverURL, "server", "", "Bore server URL (e.g., https://dev.example.com)")
@@ -28,6 +29,7 @@ func (c *clientConnectCommand) Run(args []string) int {
 	fs.StringVar(&subdomain, "subdomain", "", "Subdomain to claim")
 	fs.StringVar(&localURL, "local", "", "Local service URL (e.g., http://localhost:3000)")
 	fs.StringVar(&token, "token", os.Getenv("BORE_TOKEN"), "Client bearer token")
+	fs.BoolVar(&allowInsecure, "insecure", false, "Allow sending the bearer token to a non-localhost HTTP server")
 
 	if err := fs.Parse(args); err != nil {
 		return 1
@@ -51,7 +53,7 @@ func (c *clientConnectCommand) Run(args []string) int {
 	}
 
 	logger := newLogger(c.stderr)
-	cl, err := client.NewWithControlPath(serverURL, controlPath, subdomain, localURL, token, logger)
+	cl, err := client.NewWithControlPathAllowInsecure(serverURL, controlPath, subdomain, localURL, token, allowInsecure, logger)
 	if err != nil {
 		c.ui.Error(err.Error())
 		return 1
@@ -96,5 +98,10 @@ Options:
 
   -token string
       Client bearer token. Defaults to the BORE_TOKEN environment variable.
+      Prefer BORE_TOKEN so the token does not appear in shell history or
+      process listings.
+
+  -insecure
+      Allow sending the bearer token to a non-localhost HTTP server.
 `)
 }

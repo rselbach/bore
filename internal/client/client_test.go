@@ -23,6 +23,25 @@ func TestNewValidatesURLs(t *testing.T) {
 			localURL:    "http://localhost:3000",
 		},
 		{
+			name:        "localhost http allowed",
+			serverURL:   "http://localhost:8080",
+			controlPath: "/_bore/tunnel",
+			localURL:    "http://localhost:3000",
+		},
+		{
+			name:        "loopback http allowed",
+			serverURL:   "http://127.0.0.1:8080",
+			controlPath: "/_bore/tunnel",
+			localURL:    "http://localhost:3000",
+		},
+		{
+			name:        "remote http rejected",
+			serverURL:   "http://dev.example.com",
+			controlPath: "/_bore/tunnel",
+			localURL:    "http://localhost:3000",
+			wantErr:     true,
+		},
+		{
 			name:        "server missing host",
 			serverURL:   "https://",
 			controlPath: "/_bore/tunnel",
@@ -76,6 +95,13 @@ func TestNewValidatesURLs(t *testing.T) {
 				t.Fatalf("NewWithControlPath returned error: %v", err)
 			}
 		})
+	}
+}
+
+func TestNewAllowsRemoteHTTPWithInsecureOptIn(t *testing.T) {
+	_, err := NewWithControlPathAllowInsecure("http://dev.example.com", "/_bore/tunnel", "app", "http://localhost:3000", "token", true, log.New(io.Discard, "", 0))
+	if err != nil {
+		t.Fatalf("NewWithControlPathAllowInsecure returned error: %v", err)
 	}
 }
 

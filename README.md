@@ -48,11 +48,11 @@ Start it:
 ### 4. Connect your local service
 
 ```bash
-./bore connect \
+BORE_TOKEN=bor_dev_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx \
+  ./bore connect \
   -server http://127.0.0.1:8080 \
   -subdomain app \
-  -local http://localhost:3000 \
-  -token bor_dev_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+  -local http://localhost:3000
 ```
 
 Now `http://app.dev.example.com:8080` tunnels to `localhost:3000`.
@@ -97,7 +97,8 @@ subdomains = ["app", "webhook"]
 ```
 
 **`token_hash`** (recommended) — Server stores the SHA-256 hash. Pass the plaintext
-token as a CLI flag or environment variable to the client.
+token with the `BORE_TOKEN` environment variable. Avoid `-token` for normal use
+because command-line flags can appear in shell history and process listings.
 
 **`token_env`** (escape hatch for small deployments) — Server reads the plaintext
 token from the named environment variable at auth time:
@@ -126,6 +127,9 @@ listens on plain HTTP.
 If the reverse proxy is also responsible for client IP forwarding, list its
 source IP or CIDR in `server.trusted_proxies`; otherwise Bore ignores
 `X-Forwarded-For` for auth rate limiting.
+
+Remote clients must connect to Bore over HTTPS unless `bore connect -insecure`
+is explicitly set. Plain HTTP remains allowed for localhost development.
 
 ## CLI commands
 
