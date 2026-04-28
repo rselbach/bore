@@ -2,8 +2,6 @@ package server
 
 import (
 	"context"
-	"encoding/json"
-	"fmt"
 	"io"
 	"log"
 	"net/http"
@@ -60,7 +58,7 @@ func TestTunnelForwarding(t *testing.T) {
 	defer conn.Close(websocket.StatusNormalClosure, "")
 
 	// Send hello.
-	if err := writeJSON(ctx, conn, tunnel.HelloMessage{
+	if err := tunnel.WriteJSON(ctx, conn, tunnel.HelloMessage{
 		Type:      tunnel.TypeHello,
 		Subdomain: "app",
 	}); err != nil {
@@ -69,7 +67,7 @@ func TestTunnelForwarding(t *testing.T) {
 
 	// Read welcome.
 	var welcome tunnel.WelcomeMessage
-	if err := readJSON(ctx, conn, &welcome); err != nil {
+	if err := tunnel.ReadJSON(ctx, conn, &welcome); err != nil {
 		t.Fatalf("read welcome: %v", err)
 	}
 	if welcome.Type != tunnel.TypeWelcome {
@@ -97,7 +95,7 @@ func TestTunnelForwarding(t *testing.T) {
 
 	// Read request_start from tunnel.
 	var reqStart tunnel.RequestStartMessage
-	if err := readJSON(ctx, conn, &reqStart); err != nil {
+	if err := tunnel.ReadJSON(ctx, conn, &reqStart); err != nil {
 		t.Fatalf("read request_start: %v", err)
 	}
 	if reqStart.Type != tunnel.TypeRequestStart {
@@ -115,7 +113,7 @@ func TestTunnelForwarding(t *testing.T) {
 
 	// Read request_end.
 	var reqEnd tunnel.RequestEndMessage
-	if err := readJSON(ctx, conn, &reqEnd); err != nil {
+	if err := tunnel.ReadJSON(ctx, conn, &reqEnd); err != nil {
 		t.Fatalf("read request_end: %v", err)
 	}
 	if reqEnd.Type != tunnel.TypeRequestEnd {
@@ -126,7 +124,7 @@ func TestTunnelForwarding(t *testing.T) {
 	}
 
 	// Send response.
-	if err := writeJSON(ctx, conn, tunnel.ResponseStartMessage{
+	if err := tunnel.WriteJSON(ctx, conn, tunnel.ResponseStartMessage{
 		Type:      tunnel.TypeResponseStart,
 		RequestID: reqStart.RequestID,
 		Status:    200,
@@ -147,7 +145,7 @@ func TestTunnelForwarding(t *testing.T) {
 	}
 
 	// Send response_end.
-	if err := writeJSON(ctx, conn, tunnel.ResponseEndMessage{
+	if err := tunnel.WriteJSON(ctx, conn, tunnel.ResponseEndMessage{
 		Type:      tunnel.TypeResponseEnd,
 		RequestID: reqStart.RequestID,
 	}); err != nil {
@@ -212,7 +210,7 @@ func TestCancelledProxyRequestCleansPending(t *testing.T) {
 	}
 	defer conn.Close(websocket.StatusNormalClosure, "")
 
-	if err := writeJSON(ctx, conn, tunnel.HelloMessage{
+	if err := tunnel.WriteJSON(ctx, conn, tunnel.HelloMessage{
 		Type:      tunnel.TypeHello,
 		Subdomain: "app",
 	}); err != nil {
@@ -220,7 +218,7 @@ func TestCancelledProxyRequestCleansPending(t *testing.T) {
 	}
 
 	var welcome tunnel.WelcomeMessage
-	if err := readJSON(ctx, conn, &welcome); err != nil {
+	if err := tunnel.ReadJSON(ctx, conn, &welcome); err != nil {
 		t.Fatalf("read welcome: %v", err)
 	}
 
@@ -242,18 +240,18 @@ func TestCancelledProxyRequestCleansPending(t *testing.T) {
 	}()
 
 	var firstStart tunnel.RequestStartMessage
-	if err := readJSON(ctx, conn, &firstStart); err != nil {
+	if err := tunnel.ReadJSON(ctx, conn, &firstStart); err != nil {
 		t.Fatalf("read first request_start: %v", err)
 	}
 	var firstEnd tunnel.RequestEndMessage
-	if err := readJSON(ctx, conn, &firstEnd); err != nil {
+	if err := tunnel.ReadJSON(ctx, conn, &firstEnd); err != nil {
 		t.Fatalf("read first request_end: %v", err)
 	}
 
 	cancelFirst()
 
 	var abort tunnel.AbortMessage
-	if err := readJSON(ctx, conn, &abort); err != nil {
+	if err := tunnel.ReadJSON(ctx, conn, &abort); err != nil {
 		t.Fatalf("read abort: %v", err)
 	}
 	if abort.Type != tunnel.TypeAbort || abort.RequestID != firstStart.RequestID {
@@ -266,7 +264,7 @@ func TestCancelledProxyRequestCleansPending(t *testing.T) {
 		t.Fatal("timeout waiting for first request to finish")
 	}
 
-	if err := writeJSON(ctx, conn, tunnel.ResponseStartMessage{
+	if err := tunnel.WriteJSON(ctx, conn, tunnel.ResponseStartMessage{
 		Type:      tunnel.TypeResponseStart,
 		RequestID: firstStart.RequestID,
 		Status:    http.StatusOK,
@@ -300,22 +298,22 @@ func TestCancelledProxyRequestCleansPending(t *testing.T) {
 	}()
 
 	var secondStart tunnel.RequestStartMessage
-	if err := readJSON(ctx, conn, &secondStart); err != nil {
+	if err := tunnel.ReadJSON(ctx, conn, &secondStart); err != nil {
 		t.Fatalf("read second request_start: %v", err)
 	}
 	var secondEnd tunnel.RequestEndMessage
-	if err := readJSON(ctx, conn, &secondEnd); err != nil {
+	if err := tunnel.ReadJSON(ctx, conn, &secondEnd); err != nil {
 		t.Fatalf("read second request_end: %v", err)
 	}
 
-	if err := writeJSON(ctx, conn, tunnel.ResponseStartMessage{
+	if err := tunnel.WriteJSON(ctx, conn, tunnel.ResponseStartMessage{
 		Type:      tunnel.TypeResponseStart,
 		RequestID: secondStart.RequestID,
 		Status:    http.StatusNoContent,
 	}); err != nil {
 		t.Fatalf("send second response_start: %v", err)
 	}
-	if err := writeJSON(ctx, conn, tunnel.ResponseEndMessage{
+	if err := tunnel.WriteJSON(ctx, conn, tunnel.ResponseEndMessage{
 		Type:      tunnel.TypeResponseEnd,
 		RequestID: secondStart.RequestID,
 	}); err != nil {
@@ -909,7 +907,7 @@ func TestMaxConcurrentRequestsCountsStreamingResponses(t *testing.T) {
 	}
 	defer conn.Close(websocket.StatusNormalClosure, "")
 
-	if err := writeJSON(ctx, conn, tunnel.HelloMessage{
+	if err := tunnel.WriteJSON(ctx, conn, tunnel.HelloMessage{
 		Type:      tunnel.TypeHello,
 		Subdomain: "app",
 	}); err != nil {
@@ -917,7 +915,7 @@ func TestMaxConcurrentRequestsCountsStreamingResponses(t *testing.T) {
 	}
 
 	var welcome tunnel.WelcomeMessage
-	if err := readJSON(ctx, conn, &welcome); err != nil {
+	if err := tunnel.ReadJSON(ctx, conn, &welcome); err != nil {
 		t.Fatalf("read welcome: %v", err)
 	}
 
@@ -940,18 +938,18 @@ func TestMaxConcurrentRequestsCountsStreamingResponses(t *testing.T) {
 	}()
 
 	var firstStart tunnel.RequestStartMessage
-	if err := readJSON(ctx, conn, &firstStart); err != nil {
+	if err := tunnel.ReadJSON(ctx, conn, &firstStart); err != nil {
 		t.Fatalf("read first request_start: %v", err)
 	}
 	var firstEnd tunnel.RequestEndMessage
-	if err := readJSON(ctx, conn, &firstEnd); err != nil {
+	if err := tunnel.ReadJSON(ctx, conn, &firstEnd); err != nil {
 		t.Fatalf("read first request_end: %v", err)
 	}
 	if firstEnd.RequestID != firstStart.RequestID {
 		t.Fatalf("first request_id mismatch: %q vs %q", firstEnd.RequestID, firstStart.RequestID)
 	}
 
-	if err := writeJSON(ctx, conn, tunnel.ResponseStartMessage{
+	if err := tunnel.WriteJSON(ctx, conn, tunnel.ResponseStartMessage{
 		Type:      tunnel.TypeResponseStart,
 		RequestID: firstStart.RequestID,
 		Status:    http.StatusOK,
@@ -975,7 +973,7 @@ func TestMaxConcurrentRequestsCountsStreamingResponses(t *testing.T) {
 		t.Fatalf("status = %d, want 503", resp.StatusCode)
 	}
 
-	if err := writeJSON(ctx, conn, tunnel.ResponseEndMessage{
+	if err := tunnel.WriteJSON(ctx, conn, tunnel.ResponseEndMessage{
 		Type:      tunnel.TypeResponseEnd,
 		RequestID: firstStart.RequestID,
 	}); err != nil {
@@ -1030,7 +1028,7 @@ func TestRequestTimeoutAbortsStalledResponseBody(t *testing.T) {
 	}
 	defer conn.Close(websocket.StatusNormalClosure, "")
 
-	if err := writeJSON(ctx, conn, tunnel.HelloMessage{
+	if err := tunnel.WriteJSON(ctx, conn, tunnel.HelloMessage{
 		Type:      tunnel.TypeHello,
 		Subdomain: "app",
 	}); err != nil {
@@ -1038,7 +1036,7 @@ func TestRequestTimeoutAbortsStalledResponseBody(t *testing.T) {
 	}
 
 	var welcome tunnel.WelcomeMessage
-	if err := readJSON(ctx, conn, &welcome); err != nil {
+	if err := tunnel.ReadJSON(ctx, conn, &welcome); err != nil {
 		t.Fatalf("read welcome: %v", err)
 	}
 
@@ -1059,18 +1057,18 @@ func TestRequestTimeoutAbortsStalledResponseBody(t *testing.T) {
 	}()
 
 	var reqStart tunnel.RequestStartMessage
-	if err := readJSON(ctx, conn, &reqStart); err != nil {
+	if err := tunnel.ReadJSON(ctx, conn, &reqStart); err != nil {
 		t.Fatalf("read request_start: %v", err)
 	}
 	var reqEnd tunnel.RequestEndMessage
-	if err := readJSON(ctx, conn, &reqEnd); err != nil {
+	if err := tunnel.ReadJSON(ctx, conn, &reqEnd); err != nil {
 		t.Fatalf("read request_end: %v", err)
 	}
 	if reqEnd.RequestID != reqStart.RequestID {
 		t.Fatalf("request_id mismatch: %q vs %q", reqEnd.RequestID, reqStart.RequestID)
 	}
 
-	if err := writeJSON(ctx, conn, tunnel.ResponseStartMessage{
+	if err := tunnel.WriteJSON(ctx, conn, tunnel.ResponseStartMessage{
 		Type:      tunnel.TypeResponseStart,
 		RequestID: reqStart.RequestID,
 		Status:    http.StatusOK,
@@ -1079,7 +1077,7 @@ func TestRequestTimeoutAbortsStalledResponseBody(t *testing.T) {
 	}
 
 	var abort tunnel.AbortMessage
-	if err := readJSON(ctx, conn, &abort); err != nil {
+	if err := tunnel.ReadJSON(ctx, conn, &abort); err != nil {
 		t.Fatalf("read abort: %v", err)
 	}
 	if abort.Type != tunnel.TypeAbort || abort.RequestID != reqStart.RequestID {
@@ -1373,23 +1371,4 @@ func TestCheckEndpoint(t *testing.T) {
 			}
 		})
 	}
-}
-
-func readJSON(ctx context.Context, conn *websocket.Conn, v any) error {
-	typ, data, err := conn.Read(ctx)
-	if err != nil {
-		return err
-	}
-	if typ != websocket.MessageText {
-		return fmt.Errorf("expected text message, got %v", typ)
-	}
-	return json.Unmarshal(data, v)
-}
-
-func writeJSON(ctx context.Context, conn *websocket.Conn, v any) error {
-	data, err := json.Marshal(v)
-	if err != nil {
-		return err
-	}
-	return conn.Write(ctx, websocket.MessageText, data)
 }

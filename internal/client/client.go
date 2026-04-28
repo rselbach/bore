@@ -119,7 +119,7 @@ func (c *Client) runOnce(ctx context.Context) error {
 	c.conn.SetReadLimit(1 << 20)
 	defer c.conn.Close(websocket.StatusNormalClosure, "")
 
-	if err := writeJSON(ctx, c.conn, tunnel.HelloMessage{
+	if err := tunnel.WriteJSON(ctx, c.conn, tunnel.HelloMessage{
 		Type:      tunnel.TypeHello,
 		Subdomain: c.subdomain,
 	}); err != nil {
@@ -127,7 +127,7 @@ func (c *Client) runOnce(ctx context.Context) error {
 	}
 
 	var welcome tunnel.WelcomeMessage
-	if err := readJSON(ctx, c.conn, &welcome); err != nil {
+	if err := tunnel.ReadJSON(ctx, c.conn, &welcome); err != nil {
 		return fmt.Errorf("read welcome: %w", err)
 	}
 	c.logger.Printf("connected: %s", welcome.Message)
@@ -214,7 +214,7 @@ func (c *Client) handleText(ctx context.Context, data []byte) error {
 		c.handleAbort(&msg)
 
 	case tunnel.TypePing:
-		_ = writeJSON(ctx, c.conn, tunnel.PongMessage{Type: tunnel.TypePong})
+		_ = c.writeJSON(ctx, tunnel.PongMessage{Type: tunnel.TypePong})
 
 	default:
 		// Ignore unknown message types for forward compatibility.
@@ -465,23 +465,4 @@ func (c *Client) webSocketURL() (string, error) {
 	u.Path = c.controlPath
 	u.RawQuery = ""
 	return u.String(), nil
-}
-
-func readJSON(ctx context.Context, conn *websocket.Conn, v interface{}) error {
-	typ, data, err := conn.Read(ctx)
-	if err != nil {
-		return err
-	}
-	if typ != websocket.MessageText {
-		return fmt.Errorf("expected text message, got %v", typ)
-	}
-	return json.Unmarshal(data, v)
-}
-
-func writeJSON(ctx context.Context, conn *websocket.Conn, v interface{}) error {
-	data, err := json.Marshal(v)
-	if err != nil {
-		return err
-	}
-	return conn.Write(ctx, websocket.MessageText, data)
 }

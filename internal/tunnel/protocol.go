@@ -8,6 +8,36 @@
 // prefixed with the request_id.
 package tunnel
 
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+
+	"github.com/coder/websocket"
+)
+
+// ReadJSON reads a single JSON text frame from conn and unmarshals it
+// into v.
+func ReadJSON(ctx context.Context, conn *websocket.Conn, v any) error {
+	typ, data, err := conn.Read(ctx)
+	if err != nil {
+		return err
+	}
+	if typ != websocket.MessageText {
+		return fmt.Errorf("expected text message, got %v", typ)
+	}
+	return json.Unmarshal(data, v)
+}
+
+// WriteJSON marshals v to JSON and sends it as a text frame on conn.
+func WriteJSON(ctx context.Context, conn *websocket.Conn, v any) error {
+	data, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	return conn.Write(ctx, websocket.MessageText, data)
+}
+
 // Message types sent as text (JSON) frames.
 const (
 	TypeHello         = "hello"
