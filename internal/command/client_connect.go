@@ -11,6 +11,7 @@ import (
 
 	hcli "github.com/hashicorp/cli"
 	"github.com/rselbach/bore/internal/client"
+	"github.com/rselbach/bore/internal/config"
 )
 
 type clientConnectCommand struct {
@@ -19,10 +20,11 @@ type clientConnectCommand struct {
 }
 
 func (c *clientConnectCommand) Run(args []string) int {
-	var serverURL, subdomain, localURL, token string
+	var serverURL, controlPath, subdomain, localURL, token string
 	fs := flag.NewFlagSet("connect", flag.ContinueOnError)
 	fs.SetOutput(commandErrorWriter{ui: c.ui})
 	fs.StringVar(&serverURL, "server", "", "Bore server URL (e.g., https://dev.example.com)")
+	fs.StringVar(&controlPath, "control-path", config.DefaultControlPath, "WebSocket tunnel control path")
 	fs.StringVar(&subdomain, "subdomain", "", "Subdomain to claim")
 	fs.StringVar(&localURL, "local", "", "Local service URL (e.g., http://localhost:3000)")
 	fs.StringVar(&token, "token", os.Getenv("BORE_TOKEN"), "Client bearer token")
@@ -49,7 +51,7 @@ func (c *clientConnectCommand) Run(args []string) int {
 	}
 
 	logger := newLogger(c.stderr)
-	cl, err := client.New(serverURL, subdomain, localURL, token, logger)
+	cl, err := client.NewWithControlPath(serverURL, controlPath, subdomain, localURL, token, logger)
 	if err != nil {
 		c.ui.Error(err.Error())
 		return 1
@@ -82,6 +84,9 @@ Options:
 
   -server string
       Bore server URL (e.g., https://dev.example.com)
+
+  -control-path string
+      WebSocket tunnel control path. Defaults to /_bore/tunnel.
 
   -subdomain string
       Subdomain to claim (e.g., app)

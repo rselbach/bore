@@ -20,11 +20,12 @@ import (
 // Client connects to a Bore server and forwards tunneled HTTP requests
 // to a local service.
 type Client struct {
-	serverURL string
-	subdomain string
-	localBase *url.URL
-	token     string
-	logger    *log.Logger
+	serverURL   string
+	controlPath string
+	subdomain   string
+	localBase   *url.URL
+	token       string
+	logger      *log.Logger
 
 	httpClient *http.Client
 	conn       *websocket.Conn
@@ -43,18 +44,24 @@ type requestState struct {
 
 // New creates a tunnel client.
 func New(serverURL, subdomain, localURL, token string, logger *log.Logger) (*Client, error) {
+	return NewWithControlPath(serverURL, "/_bore/tunnel", subdomain, localURL, token, logger)
+}
+
+// NewWithControlPath creates a tunnel client using a custom server control path.
+func NewWithControlPath(serverURL, controlPath, subdomain, localURL, token string, logger *log.Logger) (*Client, error) {
 	local, err := url.Parse(localURL)
 	if err != nil {
 		return nil, fmt.Errorf("parse local URL: %w", err)
 	}
 	return &Client{
-		serverURL:  serverURL,
-		subdomain:  subdomain,
-		localBase:  local,
-		token:      token,
-		logger:     logger,
-		httpClient: newLocalHTTPClient(),
-		pending:    make(map[string]*requestState),
+		serverURL:   serverURL,
+		controlPath: controlPath,
+		subdomain:   subdomain,
+		localBase:   local,
+		token:       token,
+		logger:      logger,
+		httpClient:  newLocalHTTPClient(),
+		pending:     make(map[string]*requestState),
 	}, nil
 }
 
@@ -407,7 +414,8 @@ func (c *Client) webSocketURL() (string, error) {
 		return "", fmt.Errorf("unsupported server scheme %q", u.Scheme)
 	}
 
-	u.Path = "/_bore/tunnel"
+	u.Path = c.controlPath
+	u.RawQuery = ""
 	return u.String(), nil
 }
 

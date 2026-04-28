@@ -515,6 +515,72 @@ func TestEndToEnd(t *testing.T) {
 	}
 }
 
+func TestEndToEndWithCustomControlPath(t *testing.T) {
+	local := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer local.Close()
+
+	token := "bor_dev_customcontrolpath"
+	tokenHash := auth.HashToken(token)
+	cfg := config.Default()
+	cfg.Server.BaseDomain = "dev.example.com"
+	cfg.Server.ControlPath = "/custom/tunnel"
+	cfg.Limits.RequestTimeout = "5s"
+	cfg.Clients = []config.ClientConfig{
+		{
+			Name:       "test",
+			TokenHash:  tokenHash,
+			Subdomains: []string{"app"},
+		},
+	}
+
+	srv, err := New(&cfg, log.New(io.Discard, "", 0))
+	if err != nil {
+		t.Fatalf("create server: %v", err)
+	}
+	boreSrv := httptest.NewServer(srv.Handler())
+	defer boreSrv.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	clientDone := make(chan error, 1)
+	go func() {
+		cl, err := client.NewWithControlPath(boreSrv.URL, "/custom/tunnel", "app", local.URL, token, log.New(io.Discard, "", 0))
+		if err != nil {
+			clientDone <- err
+			return
+		}
+		clientDone <- cl.Run(ctx)
+	}()
+
+	time.Sleep(100 * time.Millisecond)
+
+	req, err := http.NewRequest("GET", boreSrv.URL+"/hello", nil)
+	if err != nil {
+		t.Fatalf("create request: %v", err)
+	}
+	req.Host = "app.dev.example.com"
+
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("do request: %v", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("status = %d, want 204", resp.StatusCode)
+	}
+
+	cancel()
+	select {
+	case <-clientDone:
+	case <-time.After(2 * time.Second):
+		t.Log("client goroutine did not exit cleanly")
+	}
+}
+
 func TestQueryStringForwarding(t *testing.T) {
 	queryCh := make(chan string, 1)
 	local := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
