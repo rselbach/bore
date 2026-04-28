@@ -9,6 +9,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/rselbach/bore/internal/config"
@@ -78,17 +79,64 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "Request body too large", http.StatusRequestEntityTooLarge)
 			return
 		}
+		if errors.Is(err, context.DeadlineExceeded) {
+			http.Error(w, "Gateway Timeout", http.StatusGatewayTimeout)
+			return
+		}
 		h.logger.Printf("proxy forward %s %s: %v", r.Method, r.URL, err)
 		http.Error(w, "Bad Gateway", http.StatusBadGateway)
 		return
 	}
+	resp.Body = withContextBody(ctx, resp.Body)
 	defer resp.Body.Close()
 
 	copyHeaders(w.Header(), resp.Header)
 	w.WriteHeader(resp.Status)
 	if _, err := io.Copy(w, resp.Body); err != nil {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			h.logger.Printf("proxy response body timeout: %v", ctx.Err())
+			return
+		}
 		h.logger.Printf("proxy response body copy: %v", err)
 	}
+}
+
+type contextBody struct {
+	body io.ReadCloser
+	done chan struct{}
+	once sync.Once
+	err  error
+}
+
+func withContextBody(ctx context.Context, body io.ReadCloser) io.ReadCloser {
+	if ctx.Done() == nil {
+		return body
+	}
+
+	wrapped := &contextBody{
+		body: body,
+		done: make(chan struct{}),
+	}
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = wrapped.Close()
+		case <-wrapped.done:
+		}
+	}()
+	return wrapped
+}
+
+func (b *contextBody) Read(p []byte) (int, error) {
+	return b.body.Read(p)
+}
+
+func (b *contextBody) Close() error {
+	b.once.Do(func() {
+		close(b.done)
+		b.err = b.body.Close()
+	})
+	return b.err
 }
 
 func copyHeaders(dst, src http.Header) {

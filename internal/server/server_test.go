@@ -766,6 +766,107 @@ func TestMaxConcurrentRequestsCountsStreamingResponses(t *testing.T) {
 	}
 }
 
+func TestRequestTimeoutAbortsStalledResponseBody(t *testing.T) {
+	token := "bor_dev_bodytimeout"
+	tokenHash := auth.HashToken(token)
+	cfg := config.Default()
+	cfg.Server.BaseDomain = "dev.example.com"
+	cfg.Limits.RequestTimeout = "100ms"
+	cfg.Clients = []config.ClientConfig{
+		{
+			Name:       "test",
+			TokenHash:  tokenHash,
+			Subdomains: []string{"app"},
+		},
+	}
+
+	srv, err := New(&cfg, log.New(io.Discard, "", 0))
+	if err != nil {
+		t.Fatalf("create server: %v", err)
+	}
+	boreSrv := httptest.NewServer(srv.Handler())
+	defer boreSrv.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	wsURL := "ws://" + boreSrv.Listener.Addr().String() + "/_bore/tunnel"
+	conn, _, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{
+		HTTPHeader: http.Header{
+			"Authorization": []string{"Bearer " + token},
+		},
+	})
+	if err != nil {
+		t.Fatalf("dial tunnel: %v", err)
+	}
+	defer conn.Close(websocket.StatusNormalClosure, "")
+
+	if err := writeJSON(ctx, conn, tunnel.HelloMessage{
+		Type:      tunnel.TypeHello,
+		Subdomain: "app",
+	}); err != nil {
+		t.Fatalf("send hello: %v", err)
+	}
+
+	var welcome tunnel.WelcomeMessage
+	if err := readJSON(ctx, conn, &welcome); err != nil {
+		t.Fatalf("read welcome: %v", err)
+	}
+
+	requestDone := make(chan error, 1)
+	go func() {
+		req, err := http.NewRequest("GET", boreSrv.URL+"/stall", nil)
+		if err != nil {
+			requestDone <- err
+			return
+		}
+		req.Host = "app.dev.example.com"
+
+		resp, err := http.DefaultClient.Do(req)
+		if resp != nil {
+			resp.Body.Close()
+		}
+		requestDone <- err
+	}()
+
+	var reqStart tunnel.RequestStartMessage
+	if err := readJSON(ctx, conn, &reqStart); err != nil {
+		t.Fatalf("read request_start: %v", err)
+	}
+	var reqEnd tunnel.RequestEndMessage
+	if err := readJSON(ctx, conn, &reqEnd); err != nil {
+		t.Fatalf("read request_end: %v", err)
+	}
+	if reqEnd.RequestID != reqStart.RequestID {
+		t.Fatalf("request_id mismatch: %q vs %q", reqEnd.RequestID, reqStart.RequestID)
+	}
+
+	if err := writeJSON(ctx, conn, tunnel.ResponseStartMessage{
+		Type:      tunnel.TypeResponseStart,
+		RequestID: reqStart.RequestID,
+		Status:    http.StatusOK,
+	}); err != nil {
+		t.Fatalf("send response_start: %v", err)
+	}
+
+	var abort tunnel.AbortMessage
+	if err := readJSON(ctx, conn, &abort); err != nil {
+		t.Fatalf("read abort: %v", err)
+	}
+	if abort.Type != tunnel.TypeAbort || abort.RequestID != reqStart.RequestID {
+		t.Fatalf("abort = %#v, want request_id %q", abort, reqStart.RequestID)
+	}
+
+	select {
+	case err := <-requestDone:
+		if err != nil {
+			t.Fatalf("proxy request returned error: %v", err)
+		}
+	case <-ctx.Done():
+		t.Fatal("timeout waiting for proxy request to finish")
+	}
+}
+
 func TestPostBodyForwarding(t *testing.T) {
 	var echoBody []byte
 	local := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
