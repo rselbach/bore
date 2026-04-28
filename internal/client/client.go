@@ -25,10 +25,11 @@ type Client struct {
 	token     string
 	logger    *log.Logger
 
-	conn    *websocket.Conn
-	writeMu sync.Mutex
-	mu      sync.Mutex
-	pending map[string]*requestState
+	httpClient *http.Client
+	conn       *websocket.Conn
+	writeMu    sync.Mutex
+	mu         sync.Mutex
+	pending    map[string]*requestState
 }
 
 type requestState struct {
@@ -46,12 +47,13 @@ func New(serverURL, subdomain, localURL, token string, logger *log.Logger) (*Cli
 		return nil, fmt.Errorf("parse local URL: %w", err)
 	}
 	return &Client{
-		serverURL: serverURL,
-		subdomain: subdomain,
-		localBase: local,
-		token:     token,
-		logger:    logger,
-		pending:   make(map[string]*requestState),
+		serverURL:  serverURL,
+		subdomain:  subdomain,
+		localBase:  local,
+		token:      token,
+		logger:     logger,
+		httpClient: newLocalHTTPClient(),
+		pending:    make(map[string]*requestState),
 	}, nil
 }
 
@@ -289,7 +291,7 @@ func (c *Client) handleRequest(ctx context.Context, msg *tunnel.RequestStartMess
 		}
 	}
 
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := c.httpClient.Do(req)
 	if err != nil {
 		c.logger.Printf("local request failed: %v", err)
 		c.sendErrorResponse(ctx, msg.RequestID, http.StatusBadGateway)
@@ -338,6 +340,14 @@ func (c *Client) handleRequest(ctx context.Context, msg *tunnel.RequestStartMess
 		RequestID: msg.RequestID,
 	}); err != nil {
 		c.logger.Printf("send response_end: %v", err)
+	}
+}
+
+func newLocalHTTPClient() *http.Client {
+	return &http.Client{
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
 	}
 }
 

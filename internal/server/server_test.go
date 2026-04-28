@@ -592,6 +592,92 @@ func TestQueryStringForwarding(t *testing.T) {
 	}
 }
 
+func TestLocalRedirectIsForwarded(t *testing.T) {
+	externalCalled := make(chan struct{}, 1)
+	external := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		externalCalled <- struct{}{}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer external.Close()
+
+	local := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, external.URL+"/target", http.StatusFound)
+	}))
+	defer local.Close()
+
+	token := "bor_dev_redirect"
+	tokenHash := auth.HashToken(token)
+	cfg := config.Default()
+	cfg.Server.BaseDomain = "dev.example.com"
+	cfg.Limits.RequestTimeout = "5s"
+	cfg.Clients = []config.ClientConfig{
+		{
+			Name:       "test",
+			TokenHash:  tokenHash,
+			Subdomains: []string{"app"},
+		},
+	}
+
+	srv, err := New(&cfg, log.New(io.Discard, "", 0))
+	if err != nil {
+		t.Fatalf("create server: %v", err)
+	}
+	boreSrv := httptest.NewServer(srv.Handler())
+	defer boreSrv.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	clientDone := make(chan error, 1)
+	go func() {
+		cl, err := client.New(boreSrv.URL, "app", local.URL, token, log.New(io.Discard, "", 0))
+		if err != nil {
+			clientDone <- err
+			return
+		}
+		clientDone <- cl.Run(ctx)
+	}()
+
+	time.Sleep(100 * time.Millisecond)
+
+	req, err := http.NewRequest("GET", boreSrv.URL+"/redirect", nil)
+	if err != nil {
+		t.Fatalf("create request: %v", err)
+	}
+	req.Host = "app.dev.example.com"
+
+	publicClient := &http.Client{
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	resp, err := publicClient.Do(req)
+	if err != nil {
+		t.Fatalf("do request: %v", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusFound {
+		t.Fatalf("status = %d, want 302", resp.StatusCode)
+	}
+	if got, want := resp.Header.Get("Location"), external.URL+"/target"; got != want {
+		t.Fatalf("location = %q, want %q", got, want)
+	}
+
+	select {
+	case <-externalCalled:
+		t.Fatal("bore client followed local-service redirect")
+	default:
+	}
+
+	cancel()
+	select {
+	case <-clientDone:
+	case <-time.After(2 * time.Second):
+		t.Log("client goroutine did not exit cleanly")
+	}
+}
+
 func TestMaxConcurrentRequests(t *testing.T) {
 	block := make(chan struct{})
 	reqArrived := make(chan struct{}, 3)
