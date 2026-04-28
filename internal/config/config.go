@@ -189,7 +189,12 @@ func (c ClientConfig) verifyToken(token string) bool {
 	}
 	if c.TokenEnv != "" {
 		envToken := strings.TrimSpace(os.Getenv(c.TokenEnv))
-		return envToken != "" && subtle.ConstantTimeCompare([]byte(token), []byte(envToken)) == 1
+		if envToken == "" {
+			return false
+		}
+		tokenHash := auth.HashToken(token)
+		envHash := auth.HashToken(envToken)
+		return subtle.ConstantTimeCompare([]byte(tokenHash), []byte(envHash)) == 1
 	}
 	return false
 }
