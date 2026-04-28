@@ -175,6 +175,166 @@ func TestTunnelForwarding(t *testing.T) {
 	}
 }
 
+func TestCancelledProxyRequestCleansPending(t *testing.T) {
+	token := "bor_dev_cancelcleanup"
+	tokenHash := auth.HashToken(token)
+
+	cfg := config.Default()
+	cfg.Server.BaseDomain = "dev.example.com"
+	cfg.Limits.RequestTimeout = "5s"
+	cfg.Clients = []config.ClientConfig{
+		{
+			Name:       "test",
+			TokenHash:  tokenHash,
+			Subdomains: []string{"app"},
+		},
+	}
+
+	srv, err := New(&cfg, log.New(io.Discard, "", 0))
+	if err != nil {
+		t.Fatalf("create server: %v", err)
+	}
+
+	httpSrv := httptest.NewServer(srv.Handler())
+	defer httpSrv.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	wsURL := "ws://" + httpSrv.Listener.Addr().String() + "/_bore/tunnel"
+	conn, _, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{
+		HTTPHeader: http.Header{
+			"Authorization": []string{"Bearer " + token},
+		},
+	})
+	if err != nil {
+		t.Fatalf("dial tunnel: %v", err)
+	}
+	defer conn.Close(websocket.StatusNormalClosure, "")
+
+	if err := writeJSON(ctx, conn, tunnel.HelloMessage{
+		Type:      tunnel.TypeHello,
+		Subdomain: "app",
+	}); err != nil {
+		t.Fatalf("send hello: %v", err)
+	}
+
+	var welcome tunnel.WelcomeMessage
+	if err := readJSON(ctx, conn, &welcome); err != nil {
+		t.Fatalf("read welcome: %v", err)
+	}
+
+	firstCtx, cancelFirst := context.WithCancel(context.Background())
+	firstDone := make(chan error, 1)
+	go func() {
+		req, err := http.NewRequestWithContext(firstCtx, "GET", httpSrv.URL+"/first", nil)
+		if err != nil {
+			firstDone <- err
+			return
+		}
+		req.Host = "app.dev.example.com"
+
+		resp, err := http.DefaultClient.Do(req)
+		if resp != nil {
+			resp.Body.Close()
+		}
+		firstDone <- err
+	}()
+
+	var firstStart tunnel.RequestStartMessage
+	if err := readJSON(ctx, conn, &firstStart); err != nil {
+		t.Fatalf("read first request_start: %v", err)
+	}
+	var firstEnd tunnel.RequestEndMessage
+	if err := readJSON(ctx, conn, &firstEnd); err != nil {
+		t.Fatalf("read first request_end: %v", err)
+	}
+
+	cancelFirst()
+
+	var abort tunnel.AbortMessage
+	if err := readJSON(ctx, conn, &abort); err != nil {
+		t.Fatalf("read abort: %v", err)
+	}
+	if abort.Type != tunnel.TypeAbort || abort.RequestID != firstStart.RequestID {
+		t.Fatalf("abort = %#v, want request_id %q", abort, firstStart.RequestID)
+	}
+
+	select {
+	case <-firstDone:
+	case <-ctx.Done():
+		t.Fatal("timeout waiting for first request to finish")
+	}
+
+	if err := writeJSON(ctx, conn, tunnel.ResponseStartMessage{
+		Type:      tunnel.TypeResponseStart,
+		RequestID: firstStart.RequestID,
+		Status:    http.StatusOK,
+	}); err != nil {
+		t.Fatalf("send late response_start: %v", err)
+	}
+	lateBody := []byte("late")
+	frame := make([]byte, tunnel.RequestIDLength+len(lateBody))
+	copy(frame, firstStart.RequestID)
+	copy(frame[tunnel.RequestIDLength:], lateBody)
+	if err := conn.Write(ctx, websocket.MessageBinary, frame); err != nil {
+		t.Fatalf("send late body: %v", err)
+	}
+
+	secondRespCh := make(chan *http.Response, 1)
+	secondErrCh := make(chan error, 1)
+	go func() {
+		req, err := http.NewRequest("GET", httpSrv.URL+"/second", nil)
+		if err != nil {
+			secondErrCh <- err
+			return
+		}
+		req.Host = "app.dev.example.com"
+
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			secondErrCh <- err
+			return
+		}
+		secondRespCh <- resp
+	}()
+
+	var secondStart tunnel.RequestStartMessage
+	if err := readJSON(ctx, conn, &secondStart); err != nil {
+		t.Fatalf("read second request_start: %v", err)
+	}
+	var secondEnd tunnel.RequestEndMessage
+	if err := readJSON(ctx, conn, &secondEnd); err != nil {
+		t.Fatalf("read second request_end: %v", err)
+	}
+
+	if err := writeJSON(ctx, conn, tunnel.ResponseStartMessage{
+		Type:      tunnel.TypeResponseStart,
+		RequestID: secondStart.RequestID,
+		Status:    http.StatusNoContent,
+	}); err != nil {
+		t.Fatalf("send second response_start: %v", err)
+	}
+	if err := writeJSON(ctx, conn, tunnel.ResponseEndMessage{
+		Type:      tunnel.TypeResponseEnd,
+		RequestID: secondStart.RequestID,
+	}); err != nil {
+		t.Fatalf("send second response_end: %v", err)
+	}
+
+	select {
+	case resp := <-secondRespCh:
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusNoContent {
+			t.Fatalf("status = %d, want 204", resp.StatusCode)
+		}
+	case err := <-secondErrCh:
+		t.Fatalf("second proxy request: %v", err)
+	case <-ctx.Done():
+		t.Fatal("timeout waiting for second proxy response")
+	}
+}
+
 func TestProxyTunnelOffline(t *testing.T) {
 	cfg := config.Default()
 	cfg.Server.BaseDomain = "dev.example.com"

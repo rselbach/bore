@@ -26,6 +26,8 @@ var (
 	ErrRequestBodyTooLarge = errors.New("request body too large")
 )
 
+const abortWriteTimeout = 5 * time.Second
+
 // ProxyResponse is the response received from a tunnel client for a
 // proxied request.
 type ProxyResponse struct {
@@ -167,16 +169,13 @@ func (s *Session) Forward(ctx context.Context, r *http.Request, maxBody int64) (
 		Headers:   cloneHeaders(r.Header),
 	}
 	if err := s.writeJSON(ctx, reqStart); err != nil {
+		s.removePending(requestID, err)
 		return nil, fmt.Errorf("send request_start: %w", err)
 	}
 
 	if err := s.streamRequestBody(ctx, requestID, r.Body, maxBody); err != nil {
-		if errors.Is(err, ErrRequestBodyTooLarge) {
-			_ = s.writeJSON(context.WithoutCancel(ctx), AbortMessage{
-				Type:      TypeAbort,
-				RequestID: requestID,
-			})
-		}
+		s.removePending(requestID, err)
+		s.sendAbort(requestID)
 		return nil, err
 	}
 
@@ -186,6 +185,8 @@ func (s *Session) Forward(ctx context.Context, r *http.Request, maxBody int64) (
 		RequestID: requestID,
 	}
 	if err := s.writeJSON(ctx, reqEnd); err != nil {
+		s.removePending(requestID, err)
+		s.sendAbort(requestID)
 		return nil, fmt.Errorf("send request_end: %w", err)
 	}
 
@@ -195,12 +196,11 @@ func (s *Session) Forward(ctx context.Context, r *http.Request, maxBody int64) (
 		return resp, nil
 	case <-ctx.Done():
 		// Caller cancelled; tell the client to abort.
-		_ = s.writeJSON(context.WithoutCancel(ctx), AbortMessage{
-			Type:      TypeAbort,
-			RequestID: requestID,
-		})
+		s.removePending(requestID, ctx.Err())
+		s.sendAbort(requestID)
 		return nil, ctx.Err()
 	case <-s.ctx.Done():
+		s.removePending(requestID, errors.New("tunnel disconnected"))
 		return nil, errors.New("tunnel disconnected")
 	}
 }
@@ -302,7 +302,14 @@ func (s *Session) handleResponseStart(msg *ResponseStartMessage) {
 	resp := &ProxyResponse{
 		Status: msg.Status,
 		Header: toHTTPHeader(msg.Headers),
-		Body:   bodyR,
+		Body: &responseBody{
+			reader: bodyR,
+			onClose: func() {
+				if s.removePending(msg.RequestID, errors.New("proxy response body closed")) {
+					s.sendAbort(msg.RequestID)
+				}
+			},
+		},
 	}
 
 	select {
@@ -312,17 +319,11 @@ func (s *Session) handleResponseStart(msg *ResponseStartMessage) {
 }
 
 func (s *Session) handleResponseEnd(msg *ResponseEndMessage) {
-	s.closePendingBody(msg.RequestID)
-	s.mu.Lock()
-	delete(s.pending, msg.RequestID)
-	s.mu.Unlock()
+	s.removePending(msg.RequestID, nil)
 }
 
 func (s *Session) handleAbort(msg *AbortMessage) {
-	s.closePendingBodyWithError(msg.RequestID, errors.New("client aborted request"))
-	s.mu.Lock()
-	delete(s.pending, msg.RequestID)
-	s.mu.Unlock()
+	s.removePending(msg.RequestID, errors.New("client aborted request"))
 }
 
 func (s *Session) handleBinary(data []byte) error {
@@ -354,36 +355,39 @@ func (s *Session) handleBinary(data []byte) error {
 	return nil
 }
 
-func (s *Session) closePendingBody(requestID string) {
+func (s *Session) removePending(requestID string, err error) bool {
 	s.mu.Lock()
 	pr, ok := s.pending[requestID]
+	if ok {
+		delete(s.pending, requestID)
+	}
 	s.mu.Unlock()
 	if !ok {
-		return
+		return false
 	}
 
 	pr.mu.Lock()
 	defer pr.mu.Unlock()
-	if pr.bodyW != nil && !pr.done {
-		pr.bodyW.Close()
-		pr.done = true
+	if pr.bodyW == nil || pr.done {
+		return true
 	}
+	if err != nil {
+		pr.bodyW.CloseWithError(err)
+	} else {
+		pr.bodyW.Close()
+	}
+	pr.done = true
+	return true
 }
 
-func (s *Session) closePendingBodyWithError(requestID string, err error) {
-	s.mu.Lock()
-	pr, ok := s.pending[requestID]
-	s.mu.Unlock()
-	if !ok {
-		return
-	}
+func (s *Session) sendAbort(requestID string) {
+	ctx, cancel := context.WithTimeout(context.Background(), abortWriteTimeout)
+	defer cancel()
 
-	pr.mu.Lock()
-	defer pr.mu.Unlock()
-	if pr.bodyW != nil && !pr.done {
-		pr.bodyW.CloseWithError(err)
-		pr.done = true
-	}
+	_ = s.writeJSON(ctx, AbortMessage{
+		Type:      TypeAbort,
+		RequestID: requestID,
+	})
 }
 
 // writeJSON marshals v and sends it as a text frame.
@@ -470,6 +474,21 @@ func (s *Session) cleanupPending() {
 		pr.mu.Unlock()
 		delete(s.pending, id)
 	}
+}
+
+type responseBody struct {
+	reader  *io.PipeReader
+	onClose func()
+}
+
+func (b *responseBody) Read(p []byte) (int, error) {
+	return b.reader.Read(p)
+}
+
+func (b *responseBody) Close() error {
+	err := b.reader.Close()
+	b.onClose()
+	return err
 }
 
 // cloneHeaders creates a shallow copy of headers, stripping hop-by-hop
