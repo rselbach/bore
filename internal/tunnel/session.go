@@ -57,6 +57,7 @@ type Session struct {
 
 type pendingRequest struct {
 	responseCh chan *ProxyResponse
+	release    func()
 	bodyW      *io.PipeWriter
 	mu         sync.Mutex
 	done       bool
@@ -148,12 +149,25 @@ func (s *Session) Forward(ctx context.Context, r *http.Request, maxBody int64) (
 		s.activeReqs.Add(-1)
 		return nil, ErrTooManyConcurrent
 	}
-	defer s.activeReqs.Add(-1)
+
+	var releaseOnce sync.Once
+	releaseActive := func() {
+		releaseOnce.Do(func() {
+			s.activeReqs.Add(-1)
+		})
+	}
+	releaseOnReturn := true
+	defer func() {
+		if releaseOnReturn {
+			releaseActive()
+		}
+	}()
 
 	requestID := uuid.New().String()
 
 	pr := &pendingRequest{
 		responseCh: make(chan *ProxyResponse, 1),
+		release:    releaseActive,
 	}
 
 	s.mu.Lock()
@@ -193,6 +207,7 @@ func (s *Session) Forward(ctx context.Context, r *http.Request, maxBody int64) (
 	// Wait for response or cancellation.
 	select {
 	case resp := <-pr.responseCh:
+		releaseOnReturn = false
 		return resp, nil
 	case <-ctx.Done():
 		// Caller cancelled; tell the client to abort.
@@ -303,7 +318,8 @@ func (s *Session) handleResponseStart(msg *ResponseStartMessage) {
 		Status: msg.Status,
 		Header: toHTTPHeader(msg.Headers),
 		Body: &responseBody{
-			reader: bodyR,
+			reader:  bodyR,
+			release: pr.release,
 			onClose: func() {
 				if s.removePending(msg.RequestID, errors.New("proxy response body closed")) {
 					s.sendAbort(msg.RequestID)
@@ -478,6 +494,7 @@ func (s *Session) cleanupPending() {
 
 type responseBody struct {
 	reader  *io.PipeReader
+	release func()
 	onClose func()
 }
 
@@ -488,6 +505,7 @@ func (b *responseBody) Read(p []byte) (int, error) {
 func (b *responseBody) Close() error {
 	err := b.reader.Close()
 	b.onClose()
+	b.release()
 	return err
 }
 
