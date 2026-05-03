@@ -1,64 +1,56 @@
 package tunnel
 
 import (
+	"crypto/rand"
+	"encoding/base32"
+	"errors"
+	"strings"
 	"sync"
 )
 
-// Registry tracks active tunnel sessions keyed by subdomain.
-// Only one session may own a subdomain at a time; registering a new
-// session replaces the old one.
 type Registry struct {
 	mu       sync.RWMutex
 	sessions map[string]*Session
 }
 
-// NewRegistry returns an empty active tunnel registry.
 func NewRegistry() *Registry {
-	return &Registry{
-		sessions: make(map[string]*Session),
-	}
+	return &Registry{sessions: make(map[string]*Session)}
 }
 
-// Register stores session as the active tunnel for subdomain, closing
-// any previously active session for that subdomain.
-func (r *Registry) Register(subdomain string, s *Session) {
+func (r *Registry) Register(session *Session) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-
-	if prev, ok := r.sessions[subdomain]; ok {
-		prev.CloseEvicted()
+	if _, exists := r.sessions[session.ID]; exists {
+		return errors.New("tunnel already exists")
 	}
-	r.sessions[subdomain] = s
+	r.sessions[session.ID] = session
+	return nil
 }
 
-// Lookup returns the active tunnel session for subdomain, or nil if
-// none is registered.
-func (r *Registry) Lookup(subdomain string) *Session {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	return r.sessions[subdomain]
-}
-
-// Has reports whether an active tunnel is registered for subdomain.
-func (r *Registry) Has(subdomain string) bool {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	_, ok := r.sessions[subdomain]
-	return ok
-}
-
-// Remove deletes the session for subdomain if it matches s.
-func (r *Registry) Remove(subdomain string, s *Session) {
+func (r *Registry) Unregister(id string, session *Session) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if cur, ok := r.sessions[subdomain]; ok && cur == s {
-		delete(r.sessions, subdomain)
+	if r.sessions[id] == session {
+		delete(r.sessions, id)
 	}
 }
 
-// Count returns the number of active tunnels.
-func (r *Registry) Count() int {
+func (r *Registry) Get(id string) (*Session, bool) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	return len(r.sessions)
+	session, ok := r.sessions[id]
+	return session, ok
+}
+
+func RandomID(length int) (string, error) {
+	byteLen := (length*5 + 7) / 8
+	raw := make([]byte, byteLen)
+	if _, err := rand.Read(raw); err != nil {
+		return "", err
+	}
+	encoded := strings.ToLower(base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(raw))
+	if len(encoded) > length {
+		encoded = encoded[:length]
+	}
+	return encoded, nil
 }

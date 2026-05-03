@@ -1,150 +1,144 @@
-# Bore
+# bore
 
-A self-hosted HTTP tunneling tool. Expose your local development server to the
-internet through a public Bore server.
+`bore` is an MVP service for exposing local HTTP services through transient public tunnels.
 
-Think ngrok, but you own the server, the domain, and the data.
+## MVP Decisions
 
-## Quick start
-
-### 1. Build
-
-```bash
-go build ./cmd/bore/
-```
-
-### 2. Generate a token
-
-```bash
-./bore token generate
-# Token:
-# bor_dev_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
-#
-# Config:
-# token_hash = "sha256:..."
-```
-
-### 3. Start the server
-
-Create `bore.toml`:
-
-```toml
-[server]
-listen = "127.0.0.1:8080"
-base_domain = "dev.example.com"
-
-[[clients]]
-name = "laptop"
-token_hash = "sha256:..."   # paste the hash from step 2
-subdomains = ["app", "api"]
-```
-
-Start it:
-
-```bash
-./bore server serve -config bore.toml
-```
-
-### 4. Connect your local service
-
-```bash
-BORE_TOKEN=bor_dev_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx \
-  ./bore connect \
-  -server http://127.0.0.1:8080 \
-  -subdomain app \
-  -local http://localhost:3000
-```
-
-Now `http://app.dev.example.com:8080` tunnels to `localhost:3000`.
-
-## How it works
-
-```
-Browser → https://app.dev.example.com
-           → Bore server (reverse proxy)
-             → WebSocket tunnel (client-initiated, outbound)
-               → http://localhost:3000
-```
-
-- The client always initiates the tunnel connection **outbound** to the server.
-  The developer machine does not need an inbound port open.
-- A single WebSocket multiplexes all HTTP requests for one subdomain.
-- Requests and responses are streamed efficiently — no buffering the whole
-  body in memory.
+- Go server binary and Go CLI client.
+- One HTTP listener behind Caddy.
+- `bore.rselbach.com` serves the API and built-in pages.
+- `*.bore.rselbach.com` serves active tunnel traffic.
+- CLI login uses a custom OAuth 2.0 Device Authorization flow backed by GitHub social login.
+- Access tokens and browser sessions last 30 days.
+- Device codes last 10 minutes.
+- GitHub access is restricted with `BORE_GITHUB_ALLOWED_USERS`.
+- Active tunnels are transient and stored in memory.
+- Auth/device/session/token state is stored in SQLite using a pure Go driver.
+- Public HTTPS is terminated by Caddy and forwarded to the server over HTTP.
 
 ## Configuration
 
-| Key | Default | Description |
-|-----|---------|-------------|
-| `server.listen` | `127.0.0.1:8080` | Bind address |
-| `server.base_domain` | *(required)* | Public domain suffix |
-| `server.control_path` | `/_bore/tunnel` | WebSocket tunnel endpoint |
-| `server.tls_check_path` | `""` | Optional reserved domain-check endpoint |
-| `server.trusted_proxies` | `[]` | Proxy IPs/CIDRs allowed to set `X-Forwarded-For` |
-| `limits.max_request_body` | `25mb` | Max body size forwarded |
-| `limits.request_timeout` | `60s` | Per-request deadline; `0` disables |
-| `limits.tunnel_idle_timeout` | `30s` | Disconnect silent tunnels; `0` disables |
-| `limits.max_concurrent_requests_per_tunnel` | `32` | Cap in-flight requests |
+Required environment variables:
 
-### Client authorization
-
-Each `[[clients]]` entry defines one authorized client:
-
-```toml
-[[clients]]
-name = "laptop"
-token_hash = "sha256:<64 hex chars>"
-subdomains = ["app", "webhook"]
+```sh
+BORE_GITHUB_CLIENT_ID=...
+BORE_GITHUB_CLIENT_SECRET=...
+BORE_GITHUB_ALLOWED_USERS=rselbach,alice
 ```
 
-**`token_hash`** (recommended) — Server stores the SHA-256 hash. Pass the plaintext
-token with the `BORE_TOKEN` environment variable. Avoid `-token` for normal use
-because command-line flags can appear in shell history and process listings.
+Useful defaults:
 
-**`token_env`** (escape hatch for small deployments) — Server reads the plaintext
-token from the named environment variable at auth time:
-
-```toml
-[[clients]]
-name = "default"
-token_env = "BORE_TOKEN"
-subdomains = ["*"]
+```sh
+BORE_HTTP_ADDR=:3000
+BORE_BASE_DOMAIN=bore.rselbach.com
+BORE_PUBLIC_SCHEME=https
+BORE_DATABASE_PATH=bore.db
+BORE_COOKIE_NAME=bore_session
+BORE_COOKIE_SECURE=true
 ```
 
-**`subdomains`** — Which subdomains this client may claim. The literal `"*"`
-grants any single-label subdomain.
+## Device Login API
 
-### Behind a reverse proxy
+Create a device code:
 
-Point a wildcard DNS record at your server:
-
-```
-*.dev.example.com → your-server-ip
+```http
+POST /api/device-codes
 ```
 
-Put Bore behind nginx, Caddy, or traefik for TLS termination. Bore itself
-listens on plain HTTP.
+Response:
 
-If the reverse proxy is also responsible for client IP forwarding, list its
-source IP or CIDR in `server.trusted_proxies`; otherwise Bore ignores
-`X-Forwarded-For` for auth rate limiting.
-
-Remote clients must connect to Bore over HTTPS unless `bore connect -insecure`
-is explicitly set. Plain HTTP remains allowed for localhost development.
-
-If you need a domain-check endpoint for TLS automation, set
-`server.tls_check_path` to a reserved path. Leave it empty to let tunneled
-applications handle all non-control paths themselves.
-
-## CLI commands
-
-```
-bore server serve      Start the server
-bore connect           Connect a local service
-bore token generate    Generate a token + hash
-bore config validate   Validate bore.toml without starting
+```json
+{
+  "device_code": "secret-device-token",
+  "user_code": "ABCD-EFGH",
+  "verification_uri": "https://bore.rselbach.com/device",
+  "expires_in": 600,
+  "interval": 5
+}
 ```
 
-## License
+Poll until approved:
 
-MIT — see [LICENSE](LICENSE).
+```http
+POST /api/device-codes/poll
+Content-Type: application/json
+
+{"device_code":"secret-device-token"}
+```
+
+The successful response returns a 30-day bearer token.
+
+## Tunnel API
+
+Connect a tunnel WebSocket:
+
+```http
+GET /api/tunnels/connect
+Authorization: Bearer <token>
+Upgrade: websocket
+```
+
+The first frame from the server is:
+
+```json
+{
+  "type": "hello",
+  "tunnel_id": "k8f3xq9pab",
+  "public_url": "https://k8f3xq9pab.bore.rselbach.com"
+}
+```
+
+The protocol uses JSON frames with logical `stream_id` values:
+
+- `request_head`
+- `request_body`
+- `response_head`
+- `response_body`
+- `error`
+
+Body chunks are base64 encoded for the MVP. This keeps the first client implementation simple while preserving streaming semantics.
+
+## Client
+
+Build the CLI:
+
+```sh
+go build ./cmd/bore
+```
+
+Login:
+
+```sh
+bore login
+```
+
+The CLI prints a verification URL and device code. After GitHub authorization, it stores a 30-day token in:
+
+```text
+~/.config/bore/config.json
+```
+
+Override the config path with `BORE_CONFIG`.
+
+Connect a local HTTP server:
+
+```sh
+bore connect 3000
+```
+
+Useful flags:
+
+```sh
+bore login --server https://bore.rselbach.com
+bore connect --host 127.0.0.1 --server https://bore.rselbach.com 3000
+bore logout
+```
+
+## Deployment
+
+See:
+
+- `deploy/Caddyfile`
+- `deploy/bore.service`
+
+The VPS needs DNS records pointing both `bore.rselbach.com` and `*.bore.rselbach.com` to the server.

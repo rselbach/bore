@@ -3,44 +3,43 @@ package auth
 import (
 	"crypto/rand"
 	"crypto/sha256"
-	"crypto/subtle"
-	"encoding/base64"
+	"encoding/base32"
 	"encoding/hex"
-	"fmt"
-	"io"
 	"strings"
 )
 
-const (
-	TokenPrefix = "bor_dev_"
-	HashPrefix  = "sha256:"
-	tokenBytes  = 32
-)
+var base32NoPad = base32.StdEncoding.WithPadding(base32.NoPadding)
 
-func GenerateToken() (string, error) {
-	return GenerateTokenFrom(rand.Reader)
-}
-
-func GenerateTokenFrom(r io.Reader) (string, error) {
-	buf := make([]byte, tokenBytes)
-	if _, err := io.ReadFull(r, buf); err != nil {
-		return "", fmt.Errorf("generate token: %w", err)
+func RandomToken(bytes int) (string, error) {
+	raw := make([]byte, bytes)
+	if _, err := rand.Read(raw); err != nil {
+		return "", err
 	}
-
-	return TokenPrefix + base64.RawURLEncoding.EncodeToString(buf), nil
+	return strings.ToLower(base32NoPad.EncodeToString(raw)), nil
 }
 
-func HashToken(token string) string {
-	sum := sha256.Sum256([]byte(token))
-	return HashPrefix + hex.EncodeToString(sum[:])
-}
-
-func VerifyTokenHash(token, hash string) bool {
-	hash = strings.TrimSpace(hash)
-	if !strings.HasPrefix(hash, HashPrefix) {
-		return false
+func RandomUserCode() (string, error) {
+	raw := make([]byte, 5)
+	if _, err := rand.Read(raw); err != nil {
+		return "", err
 	}
+	code := strings.ToUpper(base32NoPad.EncodeToString(raw))
+	if len(code) > 8 {
+		code = code[:8]
+	}
+	return code[:4] + "-" + code[4:], nil
+}
 
-	actual := HashToken(token)
-	return subtle.ConstantTimeCompare([]byte(actual), []byte(hash)) == 1
+func HashSecret(secret string) string {
+	sum := sha256.Sum256([]byte(secret))
+	return hex.EncodeToString(sum[:])
+}
+
+func NormalizeUserCode(code string) string {
+	code = strings.TrimSpace(strings.ToUpper(code))
+	code = strings.ReplaceAll(code, "-", "")
+	if len(code) > 4 {
+		return code[:4] + "-" + code[4:]
+	}
+	return code
 }

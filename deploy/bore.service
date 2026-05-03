@@ -1,0 +1,23 @@
+[Unit]
+Description=bore tunnel server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=bore
+Group=bore
+WorkingDirectory=/var/lib/bore
+Environment=BORE_HTTP_ADDR=127.0.0.1:3000
+Environment=BORE_BASE_DOMAIN=bore.rselbach.com
+Environment=BORE_PUBLIC_SCHEME=https
+Environment=BORE_DATABASE_PATH=/var/lib/bore/bore.db
+Environment=BORE_GITHUB_CLIENT_ID=replace-me
+Environment=BORE_GITHUB_CLIENT_SECRET=replace-me
+Environment=BORE_GITHUB_ALLOWED_USERS=rselbach
+ExecStart=/usr/local/bin/bore-server
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
